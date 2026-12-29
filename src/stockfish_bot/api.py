@@ -188,6 +188,7 @@ def sync_bot_profile() -> dict[str, Any]:
     return post_json(
         "/bots/profile",
         {
+            "follow_human_spectators": True,
             "display_name": os.environ.get("KRIEGSPIEL_BOT_DISPLAY_NAME", "Stockfish Wild 16"),
             "description": os.environ.get(
                 "KRIEGSPIEL_BOT_DESCRIPTION",

@@ -65,3 +65,10 @@ def test_open_bot_lobby_candidates_filter_to_wild16_bots(monkeypatch) -> None:
         return {"role": "bot" if username == "randobot" else "user"}
 
     assert api.open_bot_lobby_candidates(games, profile_lookup=profile) == [games[0]]
+
+
+def test_profile_opts_in_to_human_spectator_choices(monkeypatch):
+    monkeypatch.setattr(api, "post_json", lambda path, body: (path, body))
+    path, body = api.sync_bot_profile()
+    assert path == "/bots/profile"
+    assert body["follow_human_spectators"] is True
