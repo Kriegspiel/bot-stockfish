@@ -197,3 +197,21 @@ def test_small_mixed_army_looks_past_a_quiet_cycle(monkeypatch):
     visited.clear()
     assert rank_lone_king(replace(belief, seconds_left=6))
     assert len(visited) == 1
+
+
+def test_rook_shuttle_can_risk_a_pawn_without_risking_mate_material():
+    # Seed 3001. After Rh5, ...Kd6 and Rh6+ the same friendly board can
+    # return indefinitely. Every alternative either risks material or draws.
+    check = Event(True, "h5h6", checks=("CHECK_RANK",))
+    cycle = (Event(True, "h6h5"), Event(False), check, Event(False))
+    belief = position("8/8/7R/6P1/1PK5/8/8/8 w - - 0 1", events=(check, Event(False)) + cycle * 2)
+    board = chess.Board(belief.visible_fen)
+    kings, repeats = _positions(belief, board)
+    assert repeats["h6h5"] == 2
+    assert _evaluate(board, kings, chess.Move.from_uci("h6h5")).risk == 0
+    first = rank_lone_king(belief)[0]
+    assert _evaluate(board, kings, chess.Move.from_uci(first)).risk == 1
+
+    # If the only alternatives expose the rook, keep it and try again.
+    forced = replace(belief, legal_actions=("h6a6", "h6h5", "h6g6"))
+    assert rank_lone_king(forced)[0] == "h6h5"

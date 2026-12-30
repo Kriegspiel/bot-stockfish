@@ -1,5 +1,12 @@
 # Release Notes
 
+## 1.0.1 — Break lone-king cycles
+
+- Fix a rook shuttle that could repeat indefinitely to protect a pawn. After
+  two repetitions the bot can risk a pawn or minor piece to make progress.
+  The search still prioritizes forced mate and avoids stalemate or exposing
+  a rook or queen when a safer continuation exists.
+
 ## 1.0.0 — Local Wild 16 search
 
 - Start from the known opening and carry a bounded set of possible positions
