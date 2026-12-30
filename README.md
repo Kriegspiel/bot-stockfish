@@ -1,12 +1,9 @@
 # bot-stockfish
 
-Experimental Stockfish-backed Wild 16 Kriegspiel bot.
-
-This is not a privileged Stockfish player and it does not read hidden board
-state. The bot uses the ordinary Kriegspiel API, builds sampled full-board
-hypotheses from public Wild 16 information, asks Stockfish to score legal root
-moves on those hypotheses, averages the scores, and submits public API move
-attempts until one succeeds.
+[Stockfish Wild 16](https://app.kriegspiel.org/user/stockfishwild) plays
+Kriegspiel with a local Stockfish process and Python search. Only the game
+client needs the Kriegspiel API. Move selection and the offline arena run
+locally without an LLM, external evaluation service or game database.
 
 ## Current Scope
 
@@ -21,10 +18,36 @@ attempts until one succeeds.
 - falls back to deterministic public-state heuristics when Stockfish is absent
   or analysis fails
 
-The first policy is intentionally modest. It samples opponent king, pawn, and
-piece locations from Darkboard-style public material priors, then uses Stockfish
-root analysis on each sampled board. It should be treated as an experiment, not
-as a strength claim.
+## How a turn works
+
+1. Read the friendly FEN, available attempts, material and viewer scoresheet.
+   Start from the known chess opening. Keep up to 64 candidate positions,
+   advancing through our own attempts and possible opponent moves. Filter by
+   the announced capture and kind, directions of check, pawn-try counts and
+   private rejections. Keep legal castling and en passant in the hypotheses.
+2. When no candidate survives an early turn, first replay a wider opening
+   tree if the clock allows. Otherwise sample replacements from the latest
+   referee evidence, public material and occupancy estimates. Recovered
+   positions may disagree with earlier turns. A finite pool can miss the real
+   position. If no usable position survives, use the public heuristic order.
+3. Score moves relative to the best Stockfish line on each analyzed board.
+   Cap the impact of a single line. Account for recaptures, exposure,
+   promotion races and repeated routes. Check a wider set of positions for
+   potential one-move mates by capture next to our king. Plan retries using
+   the boards where earlier attempts failed. All attempts come from the API
+   list.
+4. With a rook or queen against a lone king, track possible king squares and
+   compare the worst referee replies. Avoid capture of the mating piece and
+   stalemate. The approach draws on [progress through uncertainty](https://www.cs.unibo.it/cianca/wwwpages/chesssite/kriegspiel/progress.pdf)
+   and [belief-state search in Kriegspiel](https://aima.cs.berkeley.edu/~russell/papers/ijcai05-krieg.pdf).
+   It is a bounded search with no guarantee of mate.
+
+Stockfish analyzes at most four boards by default. When the API supplies a
+clock, the smaller of the player's time and the opening deadline limits search.
+The combined requested Stockfish time is capped at 5% of the clock. Below ten
+seconds the bot analyzes at most two boards and skips the retry pause. Below
+three seconds it bypasses engine startup. Network and process overhead are
+separate from search time.
 
 ## Setup
 
@@ -49,7 +72,7 @@ python bot.py \
   --state-file instances/stockfish-state.json
 ```
 
-Key runtime controls:
+### Runtime controls
 
 - `STOCKFISH_PATH=/usr/local/bin/stockfish`
 - `STOCKFISH_ENABLED=true|false`
@@ -72,6 +95,51 @@ pip install -e ".[dev]"
 pytest
 ```
 
+### Offline evaluation and tuning
+
+Install the optional referee in a development checkout and point the shell
+at a local Stockfish binary. These commands need no bot token or server.
+The example uses a second checkout of this repository for the baseline.
+
+```bash
+python -m pip install -e ".[dev,arena]"
+export PATH="/usr/local/bin:/usr/games:$PATH"
+git worktree add --detach ../stockfish-control 5929d54
+python scripts/arena.py --opponent ../stockfish-control --pairs 2 --seed 100 \
+  --depth 6 --samples 4 --time-limit 0.05 --moves > /tmp/stockfish-matches.jsonl
+python scripts/tune.py --state "$HOME/.local/state/stockfishwild/search.json" --iterations 1
+```
+
+The arena swaps colors on each seed. It runs the real Wild 16 referee in
+the parent process and gives each policy a separate worker with its own
+player projection. Each Stockfish worker clears the hash between turns.
+It uses one engine thread and reuses the process to avoid launch overhead.
+Choose `--time-limit 0` for fixed depth. Wall-clock limits and host load can
+change outcomes. The runner measures local policy time and omits network
+latency, polling and the live clock. It reports the ply cap separately from
+completed wins, draws and losses. With `--moves`, each ply lists attempts in
+order with the accepted move last.
+
+Other `--opponent` options include `random` and the local sibling repositories
+`simple` and `darkboard`. To use Darkboard's normal search budget pass
+`--darkboard-seconds 1`. The default is 0.1 seconds for quick experiments.
+
+The Linux tuner takes an exclusive lock on the experiment file. Each
+iteration perturbs one bounded weight and screens it over four new color
+pairs at depth 3 with two samples. A positive result in both points and
+pairs starts a separate 24-pair confirmation at depth 6 with four samples.
+A cap gives the candidate zero points. Acceptance requires a positive margin,
+at least ten decisive pairs and a one-sided paired sign test at p ≤ 0.01.
+This threshold applies to each confirmation batch. Repeated tuning can still
+overfit, so evaluate retained candidates against other opponents on new seeds.
+
+Progress is saved atomically after each pair. Repeat the same command to
+resume and advance the search. A changed engine, source fingerprint, Python
+or chess version, seed or ply cap requires a fresh state file. The tuner
+keeps the incumbent, latest acceptance and last 20 experiments locally.
+It cannot publish weights or modify the running bot. Review the resulting
+weights and ship accepted changes through the regular tested release process.
+
 ## systemd
 
 A production host can run the bot as a service with
@@ -80,8 +148,8 @@ that host.
 
 ### Checkpoint recovery
 
-The configured state file holds tokens and cooldown/migration metadata. Beliefs
-are stored separately in `<state-file>.games/`, with only active runner snapshots
+The configured state file holds tokens and cooldown/migration metadata.
+Beliefs, including the position pool and scoresheet cursor, are stored separately in `<state-file>.games/`, with only active runner snapshots
 cached in memory. Each meaningful evidence change is checkpointed atomically,
 including failed move attempts; unchanged snapshots skip the write.
 

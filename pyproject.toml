@@ -19,6 +19,7 @@ dependencies = [
 stockfish-bot = "stockfish_bot.api:main"
 
 [project.optional-dependencies]
+arena = ["kriegspiel==1.8.5"]
 dev = [
     "pytest>=8.0",
 ]

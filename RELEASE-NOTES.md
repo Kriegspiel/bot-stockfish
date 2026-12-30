@@ -1,5 +1,23 @@
 # Release Notes
 
+## 1.0.0 — Local Wild 16 search
+
+- Start from the known opening and carry a bounded set of possible positions
+  across turns and restarts. Older checkpoints remain readable.
+- Use player-visible checks, captures, pawn tries and private failures when
+  choosing Stockfish root moves and ordering retries. Protect the clock on
+  short turns and search supported lone-king endings separately.
+- Add an offline paired match runner and a resumable local weight search.
+  The optional `arena` extra supplies the local referee. Live play uses the
+  existing bot account, game API, dependencies and service settings.
+- The old `STOCKFISH_ILLEGAL_SAMPLE_SCORE` setting is retired. A private
+  rejection filters the possible positions without consuming a chess turn.
+
+Future releases follow [Semantic Versioning](https://semver.org/). The
+supported interface is the bot CLI, documented runtime settings and checkpoint
+compatibility. Use patch versions for compatible fixes, minor versions for
+compatible features and major versions for incompatible changes.
+
 ## 0.2.2 — Public spectator preference
 
 The bot selects Public for its seat when it discovers an active game, including
