@@ -2,7 +2,6 @@ from unittest.mock import Mock, call, patch
 
 from stockfish_bot import api
 
-
 VISIBLE_WHITE_OPENING = "8/8/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1"
 
 
@@ -51,7 +50,7 @@ def test_maybe_play_game_retries_ranked_attempts_and_persists_belief(tmp_path, m
         ("/game/game-1/move", {"uci": "d2d4"}),
     ]
     snapshot = api.checkpoint_store().load_belief("game-1")
-    assert snapshot["observed_referee_log_size"] == 1
+    assert snapshot["observed_referee_log_size"] == 2
 
 
 def test_open_bot_lobby_candidates_filter_to_wild16_bots(monkeypatch) -> None:
@@ -105,3 +104,24 @@ def test_public_spectators_retry_only_failed_games_after_starting_play() -> None
     by_id = call("/game/g1/spectators", {"mode": "public"}, timeout=2)
     assert post.call_args_list == [by_code, by_id, by_code]
     assert not scheduler.spectators_synced
+
+
+def test_retry_respects_the_projected_clock_and_terminal_result(monkeypatch):
+    state = {
+        "game_id": "clock", "state": "active", "your_color": "white", "turn": "white",
+        "your_fen": VISIBLE_WHITE_OPENING, "allowed_moves": ["e2e4", "d2d4", "b1c3", "g1f3"],
+        "possible_actions": ["move"], "clock": {"white_remaining": 60},
+    }
+    results = iter([
+        {"move_done": False, "clock": {"white_remaining": 12}},
+        {"move_done": False, "clock": {"white_remaining": 4}},
+        {"move_done": False, "game_over": True},
+    ])
+    sleeps = []
+    monkeypatch.setattr(api, "get_json", lambda _: state)
+    monkeypatch.setattr(api, "post_json", lambda path, payload: next(results))
+    monkeypatch.setattr(api, "ranked_actions", lambda b: b.legal_actions)
+    monkeypatch.setattr(api.time, "sleep", sleeps.append)
+    assert not api.maybe_play_game("clock")
+    assert sleeps == [api.FAILED_MOVE_RETRY_DELAY_SECONDS]
+    assert api.checkpoint_store().load_belief("clock")["observed_referee_log_size"] == 3

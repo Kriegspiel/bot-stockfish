@@ -14,14 +14,16 @@ from typing import Any
 
 import requests
 
+from stockfish_bot.belief import (
+    WILD16_RULESET,
+    BeliefState,
+    apply_move_result_evidence,
+    clock_remaining,
+    restore_belief_snapshot,
+    serialize_belief,
+)
 from stockfish_bot.checkpoints import CheckpointStore
-from stockfish_bot.belief import BeliefState
-from stockfish_bot.belief import WILD16_RULESET
-from stockfish_bot.belief import apply_move_result_evidence
-from stockfish_bot.belief import restore_belief_snapshot
-from stockfish_bot.belief import serialize_belief
 from stockfish_bot.policy import ranked_actions
-
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_ENV_PATH = Path(os.environ.get("STOCKFISH_BOT_ENV_PATH", PACKAGE_ROOT / ".env"))
@@ -390,6 +392,7 @@ def maybe_play_game(game: dict[str, Any] | str) -> bool:
     if not actions:
         return False
 
+    remaining = belief.seconds_left
     for index, uci in enumerate(actions):
         result = post_json(f"/game/{ref}/move", {"uci": uci})
         logger.debug("%s: tried %s -> %s", ref, uci, result.get("announcement"))
@@ -397,8 +400,15 @@ def maybe_play_game(game: dict[str, Any] | str) -> bool:
         save_belief(ref, belief)
         if result.get("move_done"):
             return True
-        if index < len(actions) - 1:
+        if result.get("game_over"):
+            return False
+        projected = clock_remaining(result, belief.color)
+        if projected is not None:
+            remaining = projected
+        if index < len(actions) - 1 and (remaining is None or remaining >= 10):
             time.sleep(FAILED_MOVE_RETRY_DELAY_SECONDS)
+            if remaining is not None:
+                remaining -= FAILED_MOVE_RETRY_DELAY_SECONDS
     return False
 
 

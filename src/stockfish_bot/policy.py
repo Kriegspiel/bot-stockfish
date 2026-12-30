@@ -2,20 +2,25 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import logging
 import os
 import random
-from typing import Any, Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
 
 import chess
 import chess.engine
 
-from stockfish_bot.belief import BeliefState
-from stockfish_bot.belief import opponent_material_counts
-from stockfish_bot.belief import parse_move
-from stockfish_bot.belief import visible_board
-
+from stockfish_bot.belief import (
+    BeliefState,
+    opponent_material_counts,
+    parse_move,
+    visible_board,
+)
+from stockfish_bot.endgame import king_mobility_scores, rank_lone_king
+from stockfish_bot.evidence import check_direction
+from stockfish_bot.positions import latest_move, rejected_moves, track_positions
 
 logger = logging.getLogger(__name__)
 EngineFactory = Callable[[str], chess.engine.SimpleEngine]
@@ -30,6 +35,17 @@ PIECE_VALUES = {
 
 
 @dataclass(frozen=True)
+class Weights:
+    """Wild 16 root terms varied by offline paired matches."""
+
+    capture: float = 0.65
+    exposure: float = 0.8
+    advance: float = 12.0
+    recapture: float = 200.0
+    retry: float = 65.0
+
+
+@dataclass(frozen=True)
 class StockfishConfig:
     stockfish_path: str = "/usr/local/bin/stockfish"
     enabled: bool = True
@@ -38,21 +54,24 @@ class StockfishConfig:
     time_limit_seconds: float = 0.05
     multipv: int = 8
     random_seed: int | None = None
-    illegal_sample_score: float = -350.0
     missing_multipv_margin: float = 50.0
+    weights: Weights = Weights()
 
     @classmethod
-    def from_env(cls) -> "StockfishConfig":
+    def from_env(cls) -> StockfishConfig:
         return cls(
             stockfish_path=os.environ.get("STOCKFISH_PATH", cls.stockfish_path).strip() or cls.stockfish_path,
             enabled=_bool_env("STOCKFISH_ENABLED", cls.enabled),
             sample_count=_int_env("STOCKFISH_SAMPLE_COUNT", cls.sample_count, minimum=1, maximum=32),
             depth=_int_env("STOCKFISH_DEPTH", cls.depth, minimum=1, maximum=30),
-            time_limit_seconds=_float_env("STOCKFISH_TIME_LIMIT_SECONDS", cls.time_limit_seconds, minimum=0.0, maximum=10.0),
+            time_limit_seconds=_float_env(
+                "STOCKFISH_TIME_LIMIT_SECONDS", cls.time_limit_seconds, minimum=0.0, maximum=10.0
+            ),
             multipv=_int_env("STOCKFISH_MULTIPV", cls.multipv, minimum=1, maximum=128),
             random_seed=_optional_int_env("STOCKFISH_RANDOM_SEED"),
-            illegal_sample_score=_float_env("STOCKFISH_ILLEGAL_SAMPLE_SCORE", cls.illegal_sample_score),
-            missing_multipv_margin=_float_env("STOCKFISH_MISSING_MULTIPV_MARGIN", cls.missing_multipv_margin, minimum=0.0),
+            missing_multipv_margin=_float_env(
+                "STOCKFISH_MISSING_MULTIPV_MARGIN", cls.missing_multipv_margin, minimum=0.0
+            ),
         )
 
 
@@ -70,7 +89,12 @@ def ranked_actions(
 
     fallback = fallback_ranked_actions(belief)
     config = config or StockfishConfig.from_env()
-    if not config.enabled:
+    if not config.enabled or (belief.seconds_left is not None and belief.seconds_left < 3):
+        return fallback
+    if ending := rank_lone_king(belief):
+        return ending
+
+    if len(actions) == 1 or belief.positions == ():
         return fallback
 
     engine_factory = engine_factory or _open_engine
@@ -88,7 +112,7 @@ def ranked_actions(
     finally:
         try:
             engine.quit()
-        except (OSError, chess.engine.EngineError):
+        except OSError, chess.engine.EngineError:
             pass
     return ranked
 
@@ -100,49 +124,51 @@ def ranked_actions_with_engine(
     config: StockfishConfig,
     fallback: Sequence[str] | None = None,
 ) -> tuple[str, ...]:
-    actions = tuple(dict.fromkeys(move for move in belief.legal_actions if isinstance(move, str)))
-    fallback_order = {uci: index for index, uci in enumerate(fallback or fallback_ranked_actions(belief))}
+    ending = rank_lone_king(belief)
+    if ending:
+        return ending
+    fallback = tuple(fallback or fallback_ranked_actions(belief))
+    visible = visible_board(belief.visible_fen)
+    if not visible or not fallback:
+        return fallback
+
     seed = config.random_seed
     if seed is None:
-        seed = hash((belief.game_id, belief.ply, belief.visible_fen, belief.legal_actions)) & 0xFFFFFFFF
-    rng = random.Random(seed)
-    boards = sample_hypothesis_boards(belief, count=config.sample_count, rng=rng)
+        seed = f"{belief.game_id}|{belief.ply}|{belief.visible_fen}|{belief.legal_actions}"
+    # Use more hypotheses for cheap capture/exposure estimates than for UCI.
+    samples = config.sample_count
+    seconds = config.time_limit_seconds
+    if belief.seconds_left is not None:
+        if belief.seconds_left < 3:
+            return fallback
+        samples = min(samples, 2 if belief.seconds_left < 10 else 8)
+        seconds = min(seconds or 1, belief.seconds_left * 0.05 / samples)
+    boards = sample_hypothesis_boards(belief, count=max(16, samples), rng=random.Random(seed))
     if not boards:
-        return tuple(fallback_order)
+        return fallback
 
-    totals = {uci: 0.0 for uci in actions}
-    observations = {uci: 0 for uci in actions}
-    limit = chess.engine.Limit(
-        depth=config.depth,
-        time=config.time_limit_seconds if config.time_limit_seconds > 0 else None,
-    )
-
-    for board in boards:
-        sample_scores = _sample_scores(
-            belief,
-            board=board,
-            actions=actions,
-            engine=engine,
-            limit=limit,
-            multipv=config.multipv,
-            illegal_sample_score=config.illegal_sample_score,
-            missing_multipv_margin=config.missing_multipv_margin,
-        )
-        if not sample_scores:
+    moves = {m: uci for uci in fallback if (m := parse_move(uci))}
+    limit = chess.engine.Limit(depth=config.depth, time=seconds if seconds > 0 else None)
+    outcomes = []
+    for i, board in enumerate(boards):
+        legal = [move for move in board.generate_legal_moves() if move in moves]
+        if not legal:
             continue
-        for uci, score in sample_scores.items():
-            totals[uci] += score
-            observations[uci] += 1
-
-    if not any(observations.values()):
-        return tuple(fallback_order)
-
-    def sort_key(uci: str) -> tuple[float, int, str]:
-        count = observations[uci] or 1
-        average = totals[uci] / count
-        return (-average, fallback_order.get(uci, 100000), uci)
-
-    return tuple(sorted(actions, key=sort_key))
+        scores = {}
+        if i < samples:
+            scores = _sample_scores(
+                board=board,
+                root_moves=legal,
+                engine=engine,
+                limit=limit,
+                multipv=config.multipv,
+                missing_multipv_margin=config.missing_multipv_margin,
+            )
+        outcomes.append({moves[m]: (_tactics(board, m, config.weights), scores.get(m)) for m in legal})
+    if not outcomes:
+        return fallback
+    bonuses = _route_bonuses(belief, visible, moves, config.weights)
+    return _attempt_plan(fallback, outcomes, bonuses, config.weights.retry)
 
 
 def sample_hypothesis_boards(
@@ -151,133 +177,207 @@ def sample_hypothesis_boards(
     count: int,
     rng: random.Random,
 ) -> tuple[chess.Board, ...]:
-    boards: list[chess.Board] = []
-    seen: set[str] = set()
-    attempts = max(count * 8, count)
-    for _ in range(attempts):
-        board = build_hypothesis_board(belief, rng=rng)
-        if board is None:
-            continue
-        key = board.board_fen()
-        if key in seen:
-            continue
-        seen.add(key)
-        boards.append(board)
-        if len(boards) >= count:
-            break
-    return tuple(boards)
-
-
-def build_hypothesis_board(belief: BeliefState, *, rng: random.Random) -> chess.Board | None:
-    board = visible_board(belief.visible_fen)
-    if board is None:
-        return None
-
-    board.turn = belief.color
-    board.castling_rights = 0
-    board.ep_square = None
-    for square, piece in list(board.piece_map().items()):
-        if piece.color != belief.color:
-            board.remove_piece_at(square)
-
-    opponent = not belief.color
-    remaining, pawns = opponent_material_counts(opponent=opponent, material_summary=belief.material_summary)
-    if remaining <= 0:
-        return board
-
-    occupied = set(board.piece_map())
-    king_square = _sample_square(
-        belief.opponent_king,
-        candidates=_king_candidates(board=board, color=belief.color, occupied=occupied),
-        rng=rng,
-    )
-    if king_square is None:
-        return None
-    board.set_piece_at(king_square, chess.Piece(chess.KING, opponent))
-    occupied.add(king_square)
-
-    pawn_squares = _sample_squares(
-        belief.opponent_pawns,
-        count=pawns,
-        candidates=_pawn_candidates(opponent=opponent, occupied=occupied),
-        rng=rng,
-    )
-    for square in pawn_squares:
-        board.set_piece_at(square, chess.Piece(chess.PAWN, opponent))
-        occupied.add(square)
-
-    non_pawn_count = max(0, remaining - pawns - 1)
-    piece_squares = _sample_squares(
-        belief.opponent_pieces,
-        count=non_pawn_count,
-        candidates=[square for square in chess.SQUARES if square not in occupied],
-        rng=rng,
-    )
-    for square, piece_type in zip(piece_squares, _opponent_piece_inventory(non_pawn_count), strict=False):
-        board.set_piece_at(square, chess.Piece(piece_type, opponent))
-
-    if board.king(belief.color) is None or board.king(opponent) is None:
-        return None
-    return board
-
-
-def fallback_ranked_actions(belief: BeliefState) -> tuple[str, ...]:
-    actions = tuple(dict.fromkeys(move for move in belief.legal_actions if isinstance(move, str)))
-    board = visible_board(belief.visible_fen)
-    latest_capture = _latest_capture_square(belief.referee_log)
-    scores = [(uci, _fallback_score(belief, board=board, uci=uci, latest_capture=latest_capture)) for uci in actions]
-    return tuple(uci for uci, _score in sorted(scores, key=lambda item: (-item[1], item[0])))
+    fens = belief.positions if belief.positions is not None else track_positions(belief, None)
+    return tuple(chess.Board(fen) for fen in rng.sample(fens, max(0, min(count, len(fens)))))
 
 
 def _sample_scores(
-    belief: BeliefState,
     *,
     board: chess.Board,
-    actions: Sequence[str],
+    root_moves: list[chess.Move],
     engine: Any,
     limit: chess.engine.Limit,
     multipv: int,
-    illegal_sample_score: float,
     missing_multipv_margin: float,
-) -> dict[str, float]:
-    root_moves: list[chess.Move] = []
-    scores = {uci: illegal_sample_score for uci in actions}
-    legal_uci: set[str] = set()
-    legal_moves = set(board.legal_moves)
-    for uci in actions:
-        move = parse_move(uci)
-        if move is not None and move in legal_moves:
-            root_moves.append(move)
-            legal_uci.add(uci)
-
-    if not root_moves:
-        return scores
-
+) -> dict[chess.Move, float]:
+    """Compare actions within one world. A won world must not swamp a lost one."""
     result = engine.analyse(
         board,
         limit,
         root_moves=root_moves,
         multipv=min(max(1, multipv), len(root_moves)),
     )
-    infos = result if isinstance(result, list) else [result]
-    returned: set[str] = set()
-    returned_scores: list[float] = []
-    for info in infos:
+    scores = {}
+    for info in result if isinstance(result, list) else [result]:
         move = _pv_move(info)
-        score = _engine_score(info, color=belief.color)
-        if move is None or score is None:
-            continue
-        uci = move.uci()
-        if uci not in legal_uci:
-            continue
-        scores[uci] = score
-        returned.add(uci)
-        returned_scores.append(score)
+        score = _engine_score(info, color=board.turn)
+        if move in root_moves and score is not None:
+            scores[move] = score
+    if not scores:
+        return {}
+    best = max(scores.values())
+    floor = min(scores.values()) - missing_multipv_margin
+    return {move: max(-450.0, scores.get(move, floor) - best) for move in root_moves}
 
-    floor = (min(returned_scores) - missing_multipv_margin) if returned_scores else 0.0
-    for uci in legal_uci - returned:
-        scores[uci] = floor
-    return scores
+
+def _tactics(board: chess.Board, move: chess.Move, weights: Weights) -> float:
+    """Captures disclose a square. Pawn tries make even a quiet sacrifice easy to find."""
+    color = board.turn
+    source, target = move.from_square, move.to_square
+    captured = board.piece_type_at(target)
+    if board.is_en_passant(move):
+        captured = chess.PAWN
+    score = weights.capture * PIECE_VALUES.get(captured, 0)
+    moved = move.promotion or board.piece_type_at(source)
+    occupied = board.occupied & ~chess.BB_SQUARES[source]
+    danger = board.attackers_mask(not color, target, occupied)
+    if danger and moved != chess.KING:
+        protected = bool(board.attackers_mask(color, target, occupied) & occupied)
+        bargain = danger & (board.kings | board.pawns)
+        contact = bool(captured or bargain)
+        value = PIECE_VALUES[moved]
+        if protected:
+            value = max(0, value - (100 if bargain else 320))
+        score -= value * weights.exposure * (1 if contact else 0.425)
+    if board.occupied_co[not color].bit_count() <= 3:
+        board.push(move)
+        check = board.is_check()
+        if not any(board.generate_legal_moves()):
+            score = 1800 if check else -1200
+        elif board.is_insufficient_material():
+            score = -800
+        elif check:
+            score += 65
+        board.pop()
+    return score
+
+
+def _route_bonuses(
+    belief: BeliefState, visible: chess.Board, moves: Mapping[chess.Move, str], weights: Weights
+) -> dict[str, float]:
+    """Tactical opportunities that can be inferred even if no sample represents them."""
+    last = latest_move(belief)
+    opponent = last if last and not last.ours else None
+    previous = []
+    costs = {}
+    age = 0
+    for event in reversed(belief.events):
+        if event.move_done and not event.ours:
+            age += 1
+            if age > 3:
+                break
+        if event.ours and not event.move_done and event.uci:
+            route = event.uci[:4]
+            costs[route] = costs.get(route, 0) + 75 * (4 - age)
+    for event in reversed(belief.events):
+        if event.capture_square is not None or len(previous) == 8:
+            break
+        if event.ours and event.move_done and event.uci:
+            previous.append(event.uci)
+    rejected = {m.uci()[:4] for m in rejected_moves(belief)}
+    remaining, pawns = opponent_material_counts(opponent=not belief.color, material_summary=belief.material_summary)
+    mobility = {}
+    if (
+        2 <= remaining <= 5
+        and pawns == remaining - 1
+        and visible.occupied.bit_count() > remaining
+        and (visible.rooks or visible.queens)
+        and not visible.occupied_co[not belief.color]
+    ):
+        mobility = king_mobility_scores(visible, moves)
+    bonuses = {}
+    for move, uci in moves.items():
+        piece = visible.piece_type_at(move.from_square)
+        value = PIECE_VALUES.get(piece, 0)
+        score = mobility.get(uci, 0.0)
+        if not (opponent and opponent.checks):
+            score -= costs.get(uci[:4], 0)
+        if uci[:4] in rejected:
+            score -= 2000
+        if opponent and opponent.checks and piece == chess.KING:
+            # An accepted step along a checking file or rank necessarily
+            # takes the adjacent checker. Try it before a quiet escape.
+            direction = check_direction(move.to_square, move.from_square)
+            if direction in ("CHECK_FILE", "CHECK_RANK") and direction in opponent.checks:
+                score += 190
+        if opponent and opponent.capture_square == move.to_square:
+            # Prefer a low-cost recapture. The opponent knows exactly
+            # where to try the immediate reply even with no board view.
+            score += weights.recapture - 0.28 * value
+            if piece in (chess.PAWN, chess.KING):
+                score += 160
+        if move.promotion:
+            score += 0.55 * PIECE_VALUES[move.promotion]
+        if piece == chess.PAWN:
+            if move.from_square % 8 != move.to_square % 8:
+                score += 110
+            rank = chess.square_rank(move.to_square)
+            progress = rank if belief.color else 7 - rank
+            score += weights.advance * max(0, progress - 2) ** 2
+        elif not (opponent and opponent.checks):
+            score -= 95 * previous.count(uci)
+            if previous and previous[0] == uci[2:4] + uci[:2]:
+                score -= 52
+            if visible.is_castling(move):
+                score += 45
+        bonuses[uci] = score
+    return bonuses
+
+
+def _attempt_plan(
+    fallback: Sequence[str],
+    outcomes: list[dict[str, tuple[float, float | None]]],
+    bonuses: Mapping[str, float],
+    retry: float,
+) -> tuple[str, ...]:
+    """After a private rejection only boards on which that move failed remain."""
+    remaining = list(fallback)
+    plan = []
+
+    def value(uci: str) -> float:
+        accepted = [row[uci] for row in outcomes if uci in row]
+        bonus = bonuses.get(uci, 0.0)
+        if not accepted:
+            # A positive pawn hint or a known recapture can still justify
+            # an attempt when the finite pool missed the relevant world.
+            return bonus - (175 if bonus > 0 else 1000)
+        tactical = sum(t for t, _ in accepted) / len(accepted)
+        analysed = [s for _, s in accepted if s is not None]
+        engine = sum(analysed) / len(analysed) if analysed else -80
+        retry_cost = retry * (1 - len(accepted) / len(outcomes))
+        return bonus + tactical + engine - retry_cost
+
+    while outcomes and remaining:
+        best = max(remaining, key=value)
+        remaining.remove(best)
+        plan.append(best)
+        outcomes = [row for row in outcomes if best not in row]
+    return _distinct_routes(plan + remaining)
+
+
+def _distinct_routes(actions: Sequence[str]) -> tuple[str, ...]:
+    # Once a promotion route fails, every underpromotion there also fails.
+    # Keep the full API list for callers but exhaust distinct choices first.
+    routes = set()
+    first, redundant = [], []
+    for uci in actions:
+        (redundant if uci[:4] in routes else first).append(uci)
+        routes.add(uci[:4])
+    return tuple(first + redundant)
+
+
+def fallback_ranked_actions(belief: BeliefState) -> tuple[str, ...]:
+    actions = tuple(dict.fromkeys(move for move in belief.legal_actions if isinstance(move, str)))
+    board = visible_board(belief.visible_fen)
+    last = latest_move(belief)
+    capture = last.capture_square if last and not last.ours else None
+    scores = [(uci, _fallback_score(belief, board=board, uci=uci, latest_capture=capture)) for uci in actions]
+    if board and last and not last.ours and last.checks:
+        king = board.king(belief.color)
+        if king is not None:
+
+            def feasible(uci: str) -> bool:
+                move = parse_move(uci)
+                if not move:
+                    return False
+                if move.from_square == king:
+                    return True
+                if len(last.checks) > 1:
+                    return False
+                return check_direction(move.to_square, king) in last.checks
+
+            scores = [(uci, score if feasible(uci) else score - 2000) for uci, score in scores]
+    return _distinct_routes([uci for uci, _ in sorted(scores, key=lambda item: (-item[1], item[0]))])
 
 
 def _pv_move(info: Mapping[str, Any]) -> chess.Move | None:
@@ -330,83 +430,11 @@ def _development_score(*, board: chess.Board, color: chess.Color, move: chess.Mo
         return (rank_gain * 12.0) + _centrality(move.to_square)
     if piece.piece_type in {chess.KNIGHT, chess.BISHOP} and _is_home_minor(color=color, square=move.from_square):
         return 28.0 + _centrality(move.to_square)
-    if piece.piece_type == chess.ROOK and _file_has_no_own_pawns(board=board, color=color, file=chess.square_file(move.to_square)):
+    if piece.piece_type == chess.ROOK and _file_has_no_own_pawns(
+        board=board, color=color, file=chess.square_file(move.to_square)
+    ):
         return 16.0
     return _centrality(move.to_square) - _centrality(move.from_square)
-
-
-def _king_candidates(*, board: chess.Board, color: chess.Color, occupied: set[chess.Square]) -> list[chess.Square]:
-    own_king = board.king(color)
-    candidates: list[chess.Square] = []
-    for square in chess.SQUARES:
-        if square in occupied:
-            continue
-        if own_king is not None and chess.square_distance(square, own_king) <= 1:
-            continue
-        if board.is_attacked_by(color, square):
-            continue
-        candidates.append(square)
-    return candidates
-
-
-def _pawn_candidates(*, opponent: chess.Color, occupied: set[chess.Square]) -> list[chess.Square]:
-    del opponent
-    return [square for square in chess.SQUARES if square not in occupied and chess.square_rank(square) not in {0, 7}]
-
-
-def _sample_squares(
-    weights: Sequence[float],
-    *,
-    count: int,
-    candidates: Sequence[chess.Square],
-    rng: random.Random,
-) -> list[chess.Square]:
-    selected: list[chess.Square] = []
-    remaining = list(candidates)
-    for _ in range(max(0, min(count, len(remaining)))):
-        square = _sample_square(weights, candidates=remaining, rng=rng)
-        if square is None:
-            break
-        selected.append(square)
-        remaining.remove(square)
-    return selected
-
-
-def _sample_square(
-    weights: Sequence[float],
-    *,
-    candidates: Sequence[chess.Square],
-    rng: random.Random,
-) -> chess.Square | None:
-    if not candidates:
-        return None
-    weighted = [(square, max(0.0, float(weights[square]) if square < len(weights) else 0.0)) for square in candidates]
-    total = sum(weight for _square, weight in weighted)
-    if total <= 0:
-        return rng.choice(list(candidates))
-    roll = rng.random() * total
-    cumulative = 0.0
-    for square, weight in weighted:
-        cumulative += weight
-        if roll <= cumulative:
-            return square
-    return weighted[-1][0]
-
-
-def _opponent_piece_inventory(count: int) -> tuple[chess.PieceType, ...]:
-    standard = (chess.QUEEN, chess.ROOK, chess.ROOK, chess.BISHOP, chess.BISHOP, chess.KNIGHT, chess.KNIGHT)
-    return standard[: max(0, min(count, len(standard)))]
-
-
-def _latest_capture_square(referee_log: Sequence[Mapping[str, Any]]) -> chess.Square | None:
-    for item in reversed(referee_log):
-        value = item.get("capture_square")
-        if isinstance(value, str):
-            try:
-                return chess.parse_square(value.lower())
-            except ValueError:
-                pass
-    return None
 
 
 def _is_home_minor(*, color: chess.Color, square: chess.Square) -> bool:
@@ -435,7 +463,9 @@ def _move_distance(uci: str) -> int:
         end = chess.parse_square(uci[2:4])
     except ValueError:
         return -1
-    return max(abs(chess.square_file(end) - chess.square_file(start)), abs(chess.square_rank(end) - chess.square_rank(start)))
+    return max(
+        abs(chess.square_file(end) - chess.square_file(start)), abs(chess.square_rank(end) - chess.square_rank(start))
+    )
 
 
 def _open_engine(path: str) -> chess.engine.SimpleEngine:
