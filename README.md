@@ -32,10 +32,12 @@ locally without an LLM, external evaluation service or game database.
    position. If no usable position survives, use the public heuristic order.
 3. Score moves relative to the best Stockfish line on each analyzed board.
    Cap the impact of a single line. Account for recaptures, exposure,
-   promotion races and repeated routes. Check a wider set of positions for
-   potential one-move mates by capture next to our king. Plan retries using
-   the boards where earlier attempts failed. All attempts come from the API
-   list.
+   promotion races and repeated routes. Discount undefended queen captures
+   when the victim or its defenders are uncertain. Check a wider set of
+   positions for mating captures near the king and back-rank attacks,
+   including quiet rook moves and promotions. Plan retries using the boards
+   where earlier attempts failed. If all are ruled out, retain the initial
+   ranking of the remaining attempts. All attempts come from the API list.
 4. With a rook or queen against a lone king, track possible king squares and
    compare the worst referee replies. Avoid capture of the mating piece and
    stalemate. The approach draws on [progress through uncertainty](https://www.cs.unibo.it/cianca/wwwpages/chesssite/kriegspiel/progress.pdf)
@@ -123,6 +125,18 @@ order with the accepted move last.
 Other `--opponent` options include `random` and the local sibling repositories
 `simple` and `darkboard`. To use Darkboard's normal search budget pass
 `--darkboard-seconds 1`. The default is 0.1 seconds for quick experiments.
+Use `--darkboard-root` to select a fixed local checkout and ignore shell
+overrides for Darkboard weights and priors. The default arena uses paired
+per-ply seeds. With `--runtime-seeds`, Stockfish derives its seed from the
+local game ID and player view, and Darkboard uses its default seed.
+
+```bash
+python scripts/arena.py --opponent darkboard --darkboard-root ../bot-darkboard-mcts \
+  --darkboard-seconds 1 --runtime-seeds --depth 6 --samples 4 --time-limit 0.05 \
+  --pairs 8 --seed 10001 --moves > /tmp/stockfish-darkboard.jsonl
+python scripts/tune.py --state "$HOME/.local/state/stockfishwild/vs-darkboard.json" \
+  --darkboard-root ../bot-darkboard-mcts --iterations 1
+```
 
 The Linux tuner takes an exclusive lock on the experiment file. Each
 iteration perturbs one bounded weight and screens it over four new color
@@ -132,6 +146,12 @@ A cap gives the candidate zero points. Acceptance requires a positive margin,
 at least ten decisive pairs and a one-sided paired sign test at p ≤ 0.01.
 This threshold applies to each confirmation batch. Repeated tuning can still
 overfit, so evaluate retained candidates against other opponents on new seeds.
+
+With `--darkboard-root`, a challenger that passes confirmation must also win
+at least six of eight games with **each** color against that checkout on
+fresh seeds. This stage uses runtime seeds, depth 6, four samples, 0.05
+seconds per sample and a one-second Darkboard budget. Only outright wins
+count. Changes to Darkboard source or local priors require a fresh state file.
 
 Progress is saved atomically after each pair. Repeat the same command to
 resume and advance the search. A changed engine, source fingerprint, Python

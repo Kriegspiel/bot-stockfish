@@ -10,12 +10,13 @@ from __future__ import annotations
 import argparse
 import json
 import multiprocessing
+import os
 import random
 import sys
 import time
 from collections import Counter
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import chess
@@ -147,6 +148,20 @@ def _simple_moves(bot, state, rng):
         yield from groups.pop(bot.choose_geometric_item(list(groups), rng=rng))
 
 
+def darkboard_root(args):
+    return (getattr(args, "darkboard_root", None) or WORKSPACE / "bot-darkboard-mcts").resolve()
+
+
+def _darkboard_source(args):
+    # Only run in the opponent process. A pinned checkout should use its
+    # own priors and default weights even in a configured developer shell.
+    if getattr(args, "darkboard_root", None):
+        for name in list(os.environ):
+            if name.startswith("DARKBOARD_"):
+                del os.environ[name]
+    return darkboard_root(args) / "src"
+
+
 def _worker(conn, source, args, weights):
     # Only state and the answers to this player's own attempts cross the pipe.
     with conn, ExitStack() as stack:
@@ -154,12 +169,16 @@ def _worker(conn, source, args, weights):
             sys.path.insert(0, str(WORKSPACE / "bot-simple-heuristics"))
             import bot
         elif source == "darkboard":
-            sys.path.insert(0, str(WORKSPACE / "bot-darkboard-mcts" / "src"))
+            src = _darkboard_source(args)
+            sys.path.insert(0, str(src))
             from darkboard_mcts.api import serialize_belief
             from darkboard_mcts.belief import BeliefState
             from darkboard_mcts.evidence import restore_belief_snapshot
             from darkboard_mcts.mcts import MCTSConfig
             from darkboard_mcts.search import after_attempt, ranked_actions
+
+            if Path(sys.modules["darkboard_mcts.search"].__file__).resolve() != src / "darkboard_mcts" / "search.py":
+                raise ImportError(f"Unexpected Darkboard import outside {src}")
         elif source != "random":
             src = Path(source).resolve() / "src"
             sys.path.insert(0, str(src))
@@ -184,6 +203,7 @@ def _worker(conn, source, args, weights):
             engine.configure({"Threads": 1})
         conn.send("ready")
         snapshot = None
+        runtime_seeds = getattr(args, "runtime_seeds", False)
         while request := conn.recv():
             state, seed = request
             if state["ply_count"] < 2:
@@ -198,14 +218,16 @@ def _worker(conn, source, args, weights):
             else:
                 belief = restore_belief_snapshot(BeliefState.from_api_state(state), snapshot)
                 if source == "darkboard":
-                    config = MCTSConfig(seed=seed, time_budget_seconds=args.darkboard_seconds)
+                    config = MCTSConfig(time_budget_seconds=args.darkboard_seconds)
+                    if not runtime_seeds:
+                        config = replace(config, seed=seed)
                     actions = ranked_actions(belief, config=config)
                 else:
                     # Production starts a cold engine each turn. Avoid process startup
                     # during benchmarks without transferring search history.
                     engine.configure({"Clear Hash": None})
                     config = StockfishConfig(
-                        random_seed=seed,
+                        random_seed=None if runtime_seeds else seed,
                         depth=args.depth,
                         sample_count=args.samples,
                         time_limit_seconds=args.time_limit,
@@ -236,7 +258,7 @@ def _worker(conn, source, args, weights):
 def player(source, args, *, weights=None):
     paths = {
         "simple": WORKSPACE / "bot-simple-heuristics" / "bot.py",
-        "darkboard": WORKSPACE / "bot-darkboard-mcts" / "src" / "darkboard_mcts" / "search.py",
+        "darkboard": darkboard_root(args) / "src" / "darkboard_mcts" / "search.py",
     }
     path = paths.get(source, Path(source) / "src" / "stockfish_bot" / "policy.py")
     if source != "random" and not path.is_file():
@@ -318,7 +340,13 @@ def main():
     parser.add_argument("--samples", type=int, default=2)
     parser.add_argument("--multipv", type=int, default=8)
     parser.add_argument("--time-limit", type=float, default=0.0, help="seconds per sample, zero for fixed depth")
+    parser.add_argument("--darkboard-root", type=Path, help="local bot-darkboard-mcts checkout")
     parser.add_argument("--darkboard-seconds", type=float, default=0.1)
+    parser.add_argument(
+        "--runtime-seeds",
+        action="store_true",
+        help="use the Stockfish game-state seed and Darkboard's default seed instead of per-ply seeds",
+    )
     parser.add_argument("--stockfish", default="stockfish", help="local Stockfish UCI executable")
     parser.add_argument("--moves", action="store_true", help="include attempts grouped by ply, accepted move last")
     args = parser.parse_args()
@@ -335,7 +363,8 @@ def main():
                 )
                 print(json.dumps(game), flush=True)
                 outcomes[game["outcome"]] += 1
-    print(json.dumps({"outcomes": outcomes, "completed": outcomes.total() - outcomes["capped"], "config": vars(args)}))
+    summary = {"outcomes": outcomes, "completed": outcomes.total() - outcomes["capped"], "config": vars(args)}
+    print(json.dumps(summary, default=str))
 
 
 if __name__ == "__main__":

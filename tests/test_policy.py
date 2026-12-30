@@ -141,7 +141,9 @@ def test_partial_multipv_in_lost_world_cannot_prefer_illegality():
     assert scores == {moves[0]: 0.0, moves[1]: -50.0}
     rows = [{m.uci(): (0, value) for m, value in scores.items()}]
     order = _attempt_plan(["a2b3", "d2d4", "e2e4"], rows, {}, retry=65)
-    assert order == ("e2e4", "a2b3", "d2d4")
+    # If a refusal contradicts every sample, keep the other supported
+    # engine move above the entirely unsupported pawn probe.
+    assert order == ("e2e4", "d2d4", "a2b3")
 
 
 def test_engine_only_sees_supported_roots_and_no_referee_board():

@@ -142,3 +142,38 @@ def test_offline_weights_reach_only_the_requested_policy(arena, monkeypatch):
         conn.recv.side_effect = [(state, 123), {"move_done": True}, None]
         arena._worker(conn, ROOT, config, overrides)
     assert seen == [weights, policy.Weights()]
+
+
+@pytest.mark.parametrize("runtime_seeds, expected", [(False, 123), (True, None)])
+def test_runtime_mode_uses_the_game_state_for_stockfish(arena, monkeypatch, runtime_seeds, expected):
+    from stockfish_bot import policy
+
+    monkeypatch.setattr(arena.chess.engine.SimpleEngine, "popen_uci", lambda path: MagicMock())
+    seen = []
+
+    def rank(belief, *, engine, config):
+        seen.append((config.random_seed, belief.game_id))
+        return ("e2e4",)
+
+    monkeypatch.setattr(policy, "ranked_actions_with_engine", rank)
+    config = SimpleNamespace(stockfish="unused", depth=3, samples=2, multipv=8, time_limit=0, runtime_seeds=runtime_seeds)
+    state = {
+        "your_color": "white",
+        "game_id": "arena-42",
+        "ply_count": 0,
+        "allowed_moves": ["e2e4"],
+        "your_fen": "8/8/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1",
+    }
+    conn = MagicMock()
+    conn.recv.side_effect = [(state, 123), {"move_done": True}, None]
+    arena._worker(conn, ROOT, config, None)
+    assert seen == [(expected, "arena-42")]
+
+
+def test_pinned_darkboard_uses_checkout_defaults_in_the_worker(arena, monkeypatch, tmp_path):
+    env = {"DARKBOARD_PRIORS_PATH": "foreign.json", "DARKBOARD_MODEL_CONTACT": "1.25", "PATH": "bin"}
+    monkeypatch.setattr(arena.os, "environ", env)
+    assert arena._darkboard_source(SimpleNamespace()) == arena.WORKSPACE / "bot-darkboard-mcts" / "src"
+    assert env["DARKBOARD_PRIORS_PATH"] == "foreign.json"
+    assert arena._darkboard_source(SimpleNamespace(darkboard_root=tmp_path)) == tmp_path / "src"
+    assert env == {"PATH": "bin"}

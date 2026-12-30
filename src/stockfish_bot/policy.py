@@ -179,8 +179,8 @@ def ranked_actions_with_engine(
 def _mate_threats(positions: Sequence[str], moves: Mapping[chess.Move, str]) -> dict[str, float]:
     """Catch mate threats that the small engine subsample can easily miss.
 
-    Only investigate captures next to our king that would mate after a
-    pass. Check each threat again after the real candidate move.
+    Test captures beside our king and back-rank attacks, including quiet
+    rook moves and promotions. Verify the exact reply after each defense.
     """
     threats = 0
     losses = {}
@@ -188,10 +188,14 @@ def _mate_threats(positions: Sequence[str], moves: Mapping[chess.Move, str]) -> 
         board = chess.Board(fen)
         if board.is_check():
             continue
-        ring = chess.BB_KING_ATTACKS[board.king(board.turn)]
+        king = board.king(board.turn)
+        targets = chess.BB_KING_ATTACKS[king] & board.occupied_co[board.turn]
+        rank = chess.BB_RANKS[chess.square_rank(king)]
+        if rank & chess.BB_BACKRANKS:
+            targets |= rank
         board.push(chess.Move.null())
         replies = []
-        for reply in board.generate_legal_captures(to_mask=ring):
+        for reply in board.generate_legal_moves(to_mask=targets):
             board.push(reply)
             if board.is_checkmate():
                 replies.append(reply)
@@ -263,15 +267,32 @@ def _tactics(board: chess.Board, move: chess.Move, weights: Weights) -> float:
     captured = board.piece_type_at(target)
     if board.is_en_passant(move):
         captured = chess.PAWN
-    score = weights.capture * PIECE_VALUES.get(captured, 0)
+    reward = PIECE_VALUES.get(captured, 0)
     moved = move.promotion or board.piece_type_at(source)
     occupied = board.occupied & ~chess.BB_SQUARES[source]
     danger = board.attackers_mask(not color, target, occupied)
+    protected = bool(board.attackers_mask(color, target, occupied) & occupied)
+    # A capture discloses the destination, but the victim's exact type
+    # is only a guess. A tiny pool can miss every potential defender.
+    # Keep the ordinary exchange score against the last enemy piece.
+    risk = 0
+    if not protected and not move.promotion and moved != chess.KING:
+        if captured and board.occupied_co[not color].bit_count() > 2:
+            if moved == chess.QUEEN:
+                reward = min(reward, PIECE_VALUES[chess.BISHOP])
+                risk = PIECE_VALUES[moved] - PIECE_VALUES[chess.PAWN]
+            else:
+                risk = 0.4 * max(0, PIECE_VALUES[moved] - 150)
+        elif not captured and moved in (chess.QUEEN, chess.ROOK):
+            risk = 0.07 * PIECE_VALUES[moved]
+    score = weights.capture * reward - weights.exposure * risk
     if danger and moved != chess.KING:
-        protected = bool(board.attackers_mask(color, target, occupied) & occupied)
         bargain = danger & (board.kings | board.pawns)
         contact = bool(captured or bargain)
         value = PIECE_VALUES[moved]
+        if not protected and board.occupied_co[color].bit_count() == 2:
+            # Losing the last source of mating material can only draw or lose.
+            value *= 2
         if protected:
             value = max(0, value - (100 if bargain else 320))
         score -= value * weights.exposure * (1 if contact else 0.425)
@@ -321,6 +342,12 @@ def _route_bonuses(
         and not visible.occupied_co[not belief.color]
     ):
         mobility = king_mobility_scores(visible, moves)
+    king = visible.king(belief.color)
+    shelter = 0
+    if king is not None and chess.BB_SQUARES[king] & chess.BB_BACKRANKS and remaining >= 2:
+        flight = chess.BB_KING_ATTACKS[king] & ~chess.BB_BACKRANKS
+        if not flight & ~visible.occupied and (visible.occupied & chess.BB_BACKRANKS).bit_count() <= 3:
+            shelter = flight & visible.pawns
     bonuses = {}
     for move, uci in moves.items():
         piece = visible.piece_type_at(move.from_square)
@@ -346,7 +373,9 @@ def _route_bonuses(
             score += 0.55 * PIECE_VALUES[move.promotion]
         if piece == chess.PAWN:
             if move.from_square % 8 != move.to_square % 8:
-                score += 110
+                score += 210 if opponent and opponent.pawn_tries else 110
+            elif chess.BB_SQUARES[move.from_square] & shelter:
+                score += 135 if move.from_square % 8 in (0, 7) else 75
             rank = chess.square_rank(move.to_square)
             progress = rank if belief.color else 7 - rank
             score += weights.advance * max(0, progress - 2) ** 2
@@ -383,8 +412,11 @@ def _attempt_plan(
         retry_cost = retry * (1 - len(accepted) / len(outcomes))
         return bonus + tactical + engine - retry_cost
 
+    # If every sampled world is contradicted by a refusal, retain the
+    # original evidence-based ordering for the untried alternatives.
+    remaining.sort(key=value, reverse=True)
     while outcomes and remaining:
-        best = max(remaining, key=value)
+        best = max(remaining, key=value) if plan else remaining[0]
         remaining.remove(best)
         plan.append(best)
         outcomes = [row for row in outcomes if best not in row]

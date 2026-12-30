@@ -1,5 +1,17 @@
 # Release Notes
 
+## 1.1.0 — Hidden defenders and back-rank safety
+
+- Account for unseen defenders when a queen captures without support. Give
+  extra protection to the last attacking piece and more weight to announced
+  pawn captures. Keep useful alternatives after an unexpected refusal.
+- Look for immediate back-rank mates by quiet moves and promotion, and
+  make room for the king behind a wall of friendly pawns.
+- Add optional runtime seeds and a pinned Darkboard opponent to the local
+  arena. The tuner can require six wins in eight games per color against
+  Darkboard after self-play confirmation. Use a new tuning state file.
+  Live settings, dependencies and saved game formats are unchanged.
+
 ## 1.0.1 — Break lone-king cycles
 
 - Fix a rook shuttle that could repeat indefinitely to protect a pawn. After

@@ -134,3 +134,69 @@ def test_scheduled_runs_do_not_overlap(tune, args):
         with pytest.raises(BlockingIOError):
             tune.run(args)
     assert not args.state.exists()
+
+
+@pytest.mark.parametrize("white, black, accepted", [(6, 6, True), (8, 5, False), (5, 8, False)])
+def test_darkboard_gate_needs_wins_with_each_color_and_resumes_pairs(tune, args, monkeypatch, white, black, accepted):
+    args.darkboard_root = args.state.parent / "pinned-darkboard"
+    seen = []
+    interrupted = False
+
+    def player(source, config, *, weights=None):
+        if source == "darkboard":
+            assert weights is None and config.darkboard_root == args.darkboard_root
+            assert config.runtime_seeds and config.darkboard_seconds == 1 and config.time_limit == 0.05
+        return nullcontext(source)
+
+    def play(players, color, seed, max_plies):
+        nonlocal interrupted
+        if players["opponent"] != "darkboard":
+            assert 10 <= seed < 38
+            return {"outcome": "win"}
+        assert players["candidate"] == tune.arena.ROOT
+        seen.append((seed, color))
+        if not interrupted and (seed, color) == (40, "black"):
+            interrupted = True
+            raise InterruptedError()
+        wins = white if color == "white" else black
+        return {"outcome": "win" if seed < 38 + wins else "capped" if color == "black" else "draw"}
+
+    monkeypatch.setattr(tune.arena, "player", player)
+    monkeypatch.setattr(tune.arena, "play", play)
+    with pytest.raises(InterruptedError):
+        tune.run(args)
+    paused = json.loads(args.state.read_text())
+    assert len(paused["pending"]["darkboard"]) == 2
+    assert paused["incumbent"] == tune.DEFAULTS
+    tune.run(args)
+    assert seen[6:] == [(n, color) for n in range(40, 46) for color in ("white", "black")]
+    state = json.loads(args.state.read_text())
+    assert state["history"][0]["accepted"] is accepted
+    assert state["history"][0]["darkboard"]["games"]["win"] == white + black
+    assert (state["incumbent"] != tune.DEFAULTS) is accepted
+
+
+def test_darkboard_gate_skips_weak_candidates_and_reserves_disjoint_seeds(tune, args, monkeypatch):
+    args.darkboard_root = args.state.parent
+    args.iterations = 2
+    monkeypatch.setattr(tune.arena, "play", lambda *args: {"outcome": "draw"})
+    tune.run(args)
+    state = json.loads(args.state.read_text())
+    assert [r["screen"]["seed"] for r in state["history"]] == [10, 46]
+    assert all(r["darkboard"] is None and not r["accepted"] for r in state["history"])
+
+
+def test_darkboard_source_and_prior_are_part_of_the_experiment(tune, tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "kriegspiel", SimpleNamespace(__file__=str(tmp_path / "game.py")))
+    args = SimpleNamespace(stockfish=sys.executable, seed=1, max_plies=400, darkboard_root=tmp_path / "db")
+    with pytest.raises(FileNotFoundError):
+        tune.experiment(args)
+    search = args.darkboard_root / "src" / "darkboard_mcts" / "search.py"
+    search.parent.mkdir(parents=True)
+    search.write_text("version = 1")
+    first = tune.experiment(args)
+    search.write_text("version = 2")
+    second = tune.experiment(args)
+    assert first != second
+    (args.darkboard_root / "priors.json").write_text("{}")
+    assert second != tune.experiment(args)

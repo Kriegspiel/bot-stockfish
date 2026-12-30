@@ -27,6 +27,7 @@ from stockfish_bot.policy import Weights
 DEFAULTS = asdict(Weights())
 SCREEN = 4
 CONFIRM = 24
+DARKBOARD_PAIRS = 8
 POINTS = {"win": 1, "draw": 0.5, "loss": 0, "capped": 0}
 
 
@@ -76,6 +77,14 @@ def experiment(args):
     files = [Path(__file__), Path(arena.__file__), Path(executable)]
     for directory in (arena.ROOT / "src" / "stockfish_bot", Path(kriegspiel.__file__).parent):
         files.extend(sorted(directory.glob("*.py")))
+    if getattr(args, "darkboard_root", None):
+        root = arena.darkboard_root(args)
+        src = root / "src" / "darkboard_mcts"
+        if not (src / "search.py").is_file():
+            raise FileNotFoundError(src / "search.py")
+        files.extend(sorted(src.glob("*.py")))
+        if (root / "priors.json").exists():
+            files.append(root / "priors.json")
     digest = hashlib.sha256()
     for path in files:
         with path.open("rb") as handle:
@@ -94,13 +103,25 @@ def batch(args, state, stage, seed, count, depth, samples):
     pairs = pending[stage]
     if len(pairs) > count:
         raise ValueError("Too many saved pairs for this stage")
-    config = argparse.Namespace(stockfish=args.stockfish, depth=depth, samples=samples, multipv=8, time_limit=0)
+    against_darkboard = stage == "darkboard"
+    config = argparse.Namespace(
+        stockfish=args.stockfish,
+        depth=depth,
+        samples=samples,
+        multipv=8,
+        time_limit=0.05 if against_darkboard else 0,
+        darkboard_seconds=1.0,
+        darkboard_root=getattr(args, "darkboard_root", None),
+        runtime_seeds=against_darkboard,
+    )
     if len(pairs) < count:
-        with (
-            arena.player(arena.ROOT, config, weights=pending["candidate"]) as challenger,
-            arena.player(arena.ROOT, config, weights=state["incumbent"]) as incumbent,
-        ):
-            players = {"candidate": challenger, "opponent": incumbent}
+        opponent = (
+            arena.player("darkboard", config)
+            if against_darkboard
+            else arena.player(arena.ROOT, config, weights=state["incumbent"])
+        )
+        with arena.player(arena.ROOT, config, weights=pending["candidate"]) as challenger, opponent as rival:
+            players = {"candidate": challenger, "opponent": rival}
             for pair_seed in range(seed + len(pairs), seed + count):
                 pair = [
                     arena.play(players, color, pair_seed, args.max_plies)["outcome"] for color in ("white", "black")
@@ -112,10 +133,11 @@ def batch(args, state, stage, seed, count, depth, samples):
 
 def step(args, state):
     iteration = state["iteration"]
-    seed = args.seed + iteration * (SCREEN + CONFIRM)
+    gate = bool(getattr(args, "darkboard_root", None))
+    seed = args.seed + iteration * (SCREEN + CONFIRM + (DARKBOARD_PAIRS if gate else 0))
     candidate = propose(state["incumbent"], iteration)
     if "pending" not in state:
-        state["pending"] = {"candidate": candidate, "screen": [], "confirmation": []}
+        state["pending"] = {"candidate": candidate, "screen": [], "confirmation": [], "darkboard": []}
         write_object(args.state, state)
     elif state["pending"]["candidate"] != candidate:
         raise ValueError("Saved challenger does not match the next perturbation")
@@ -126,12 +148,19 @@ def step(args, state):
         confirmation = batch(args, state, "confirmation", seed + SCREEN, CONFIRM, 6, 4)
 
     accepted = confirmation is not None and confirmed(confirmation)
+    darkboard = None
+    if accepted and gate:
+        darkboard = batch(args, state, "darkboard", seed + SCREEN + CONFIRM, DARKBOARD_PAIRS, 6, 4)
+        # Count only outright wins. A strong result as White cannot mask
+        # poor play as Black, and an unfinished game never earns a win.
+        accepted = all(sum(pair[seat] == "win" for pair in darkboard["pairs"]) >= 6 for seat in (0, 1))
     result = {
         "iteration": iteration,
         "incumbent": state["incumbent"],
         "candidate": candidate,
         "screen": screen,
         "confirmation": confirmation,
+        "darkboard": darkboard,
         "accepted": accepted,
     }
     if accepted:
@@ -170,6 +199,9 @@ def main():
     parser.add_argument("--iterations", type=int, default=1)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--max-plies", type=int, default=400)
+    parser.add_argument(
+        "--darkboard-root", type=Path, help="require six wins per color in eight pairs against this local checkout"
+    )
     parser.add_argument("--stockfish", default="stockfish")
     args = parser.parse_args()
     if args.iterations < 1 or args.max_plies < 1:
