@@ -234,8 +234,13 @@ def _rank(
     ratings = {}
     for uci, move in moves.items():
         result = _evaluate(board, kings, move)
-        if result.worst:
+        if result.worst or result.risk == 1:
             result.cost += 100 * repeats[uci]
+        if result.worst and repeats[uci] >= 2:
+            # A harmless shuttle can be the only move that saves every pawn.
+            # Consider risking lesser material before repeating it a third
+            # time. A forced mate has no remaining reply and stays first.
+            result.risk = 1
         ratings[uci] = result
 
     def score(uci: str) -> tuple[int, float, int, int, str]:
