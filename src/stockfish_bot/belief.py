@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
 import re
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from typing import Any
 
 import chess
 
+from stockfish_bot.evidence import Event, read_events
 
 WILD16_RULESET = "wild16"
 CAPTURE_SQUARE_PATTERN = re.compile(r"\b([A-H][1-8])\b", re.IGNORECASE)
@@ -30,7 +32,7 @@ class OpponentPriors:
 
 @dataclass(frozen=True)
 class BeliefState:
-    """Player-visible state plus coarse opponent probability matrices."""
+    """Player projection, referee evidence, and bounded hidden-position hypotheses."""
 
     color: chess.Color
     visible_fen: str
@@ -43,6 +45,11 @@ class BeliefState:
     possible_actions: tuple[str, ...] = ()
     material_summary: dict[str, Any] = field(default_factory=dict)
     referee_log: tuple[dict[str, Any], ...] = ()
+    events: tuple[Event, ...] = ()
+    seconds_left: float | None = None
+    # A bounded pool of hypotheses at the start of this decision. The next
+    # server scoresheet, including retries, advances it after a restart.
+    positions: tuple[str, ...] | None = None
     observed_referee_log_size: int = 0
     opponent_king: tuple[float, ...] = field(default_factory=lambda: (0.0,) * 64)
     opponent_pawns: tuple[float, ...] = field(default_factory=lambda: (0.0,) * 64)
@@ -65,7 +72,7 @@ class BeliefState:
         return self.visible_fen
 
     @classmethod
-    def from_api_state(cls, state: Mapping[str, Any], *, ruleset: str | None = None) -> "BeliefState":
+    def from_api_state(cls, state: Mapping[str, Any], *, ruleset: str | None = None) -> BeliefState:
         color_name = str(state.get("your_color") or "").strip().lower()
         if color_name not in {"white", "black"}:
             raise ValueError("state must include your_color as white or black")
@@ -78,22 +85,38 @@ class BeliefState:
         referee_log = state.get("referee_log") if isinstance(state.get("referee_log"), list) else []
         priors = opponent_priors(visible_fen=visible_fen, color=color, material_summary=material_summary)
 
+        ply = state.get("move_number")
+        if ply is None and type(state.get("ply_count")) is int:
+            ply = state["ply_count"] + 1
         return cls(
             color=color,
             visible_fen=visible_fen,
             legal_actions=tuple(move for move in allowed_moves if isinstance(move, str)),
             ruleset=str(ruleset or state.get("rule_variant") or WILD16_RULESET),
-            ply=_bounded_int(state.get("ply_count") or state.get("move_number"), default=1, minimum=1, maximum=10000),
+            ply=_bounded_int(ply, default=1, minimum=1, maximum=10000),
             game_id=str(state.get("game_id") or ""),
             game_state=str(state.get("state") or ""),
             turn=str(state.get("turn")) if state.get("turn") is not None else None,
             possible_actions=tuple(action for action in possible_actions if isinstance(action, str)),
             material_summary=material_summary,
             referee_log=tuple(item for item in referee_log if isinstance(item, dict)),
+            events=read_events(state, color_name),
+            seconds_left=clock_remaining(state, color),
             opponent_king=priors.king,
             opponent_pawns=priors.pawns,
             opponent_pieces=priors.pieces,
         )
+
+
+def clock_remaining(payload: Mapping[str, Any], color: chess.Color) -> float | None:
+    clock = payload.get("clock")
+    times = []
+    if isinstance(clock, dict):
+        for key in ("white_remaining" if color else "black_remaining", "opening_remaining"):
+            value = clock.get(key)
+            if type(value) in (int, float) and value >= 0:
+                times.append(float(value))
+    return min(times, default=None)
 
 
 def serialize_belief(belief: BeliefState) -> dict[str, Any]:
@@ -106,6 +129,8 @@ def serialize_belief(belief: BeliefState) -> dict[str, Any]:
         "legal_actions": list(belief.legal_actions),
         "possible_actions": list(belief.possible_actions),
         "observed_referee_log_size": belief.observed_referee_log_size,
+        "positions": list(belief.positions or ()),
+        "position_cursor": len(belief.events),
         "opponent_king": list(belief.opponent_king),
         "opponent_pawns": list(belief.opponent_pawns),
         "opponent_pieces": list(belief.opponent_pieces),
@@ -113,19 +138,23 @@ def serialize_belief(belief: BeliefState) -> dict[str, Any]:
 
 
 def restore_belief_snapshot(belief: BeliefState, snapshot: Mapping[str, Any] | None) -> BeliefState:
-    """Carry compatible persisted matrices into the current API state."""
+    """Carry compatible persisted evidence into the current API state."""
+    from stockfish_bot.positions import track_positions
 
     if not isinstance(snapshot, Mapping) or not _snapshot_is_compatible(belief, snapshot):
-        return apply_referee_log_evidence(belief)
-
-    restored = replace(
-        belief,
-        observed_referee_log_size=_bounded_log_size(snapshot.get("observed_referee_log_size")),
-        opponent_king=_matrix_from_snapshot(snapshot.get("opponent_king"), fallback=belief.opponent_king),
-        opponent_pawns=_matrix_from_snapshot(snapshot.get("opponent_pawns"), fallback=belief.opponent_pawns),
-        opponent_pieces=_matrix_from_snapshot(snapshot.get("opponent_pieces"), fallback=belief.opponent_pieces),
-    )
-    return apply_referee_log_evidence(_renormalize_to_public_state(restored))
+        snapshot = None
+    if snapshot is not None:
+        belief = _renormalize_to_public_state(replace(
+            belief,
+            observed_referee_log_size=_bounded_log_size(snapshot.get("observed_referee_log_size")),
+            opponent_king=_matrix_from_snapshot(snapshot.get("opponent_king"), fallback=belief.opponent_king),
+            opponent_pawns=_matrix_from_snapshot(snapshot.get("opponent_pawns"), fallback=belief.opponent_pawns),
+            opponent_pieces=_matrix_from_snapshot(snapshot.get("opponent_pieces"), fallback=belief.opponent_pieces),
+        ))
+    belief = apply_referee_log_evidence(belief)
+    if belief.legal_actions and (belief.seconds_left is None or belief.seconds_left >= 3):
+        belief = replace(belief, positions=track_positions(belief, snapshot))
+    return belief
 
 
 def apply_referee_log_evidence(belief: BeliefState) -> BeliefState:
@@ -201,7 +230,7 @@ def opponent_material_counts(*, opponent: chess.Color, material_summary: Mapping
     else:
         pawns = 8 - _bounded_int(pawns_captured, default=0, minimum=0, maximum=8)
         pawns = min(max(0, pawns), remaining)
-    return remaining, pawns
+    return remaining, min(pawns, max(0, remaining - 1))
 
 
 def visible_board(fen: str) -> chess.Board | None:
@@ -245,7 +274,7 @@ def _matrix_from_snapshot(value: Any, *, fallback: tuple[float, ...]) -> tuple[f
 
 
 def _mark_attempt_observed(belief: BeliefState) -> BeliefState:
-    return replace(belief, observed_referee_log_size=max(belief.observed_referee_log_size, len(belief.referee_log) + 1))
+    return replace(belief, observed_referee_log_size=max(belief.observed_referee_log_size, len(belief.referee_log)) + 1)
 
 
 def _apply_capture(
