@@ -5,7 +5,13 @@ import pytest
 
 from stockfish_bot.belief import BeliefState
 from stockfish_bot.evidence import Event
-from stockfish_bot.policy import Weights, _attacked_queens, _mate_threats, _route_bonuses, _tactics
+from stockfish_bot.policy import (
+    Weights,
+    _attacked_queens,
+    _mate_threats,
+    _route_bonuses,
+    _tactics,
+)
 
 WEIGHTS = Weights()
 
@@ -26,7 +32,9 @@ def bonuses(board, moves, *, last=None):
 
 
 @pytest.mark.parametrize("attacker", ["p", "r"])
-def test_quiet_back_rank_mate_and_promotion_are_not_limited_to_king_ring_captures(attacker):
+def test_quiet_back_rank_mate_and_promotion_are_not_limited_to_king_ring_captures(
+    attacker,
+):
     # Either ...Rc1# or ...c1=Q# wins after Ra3. Pushing h3 gives the king h2.
     b = chess.Board(f"3k4/8/8/8/R7/8/2{attacker}3PP/7K w - - 0 1")
     assert b.is_valid()
@@ -38,7 +46,9 @@ def test_promoting_pawn_and_rook_count_once_per_board_and_respect_blocking():
     # Seed 5404, White's final turn. Either ...Re1# or ...d1=Q# is possible.
     b = chess.Board("6R1/7N/3k4/5p1p/R3bP2/8/P2pr1PP/7K w - - 0 1")
     assert b.is_valid()
-    assert _mate_threats([b.fen()], actions("a4e4", "h2h3", "h2h4", "a4d4")) == {"a4e4": 800}
+    assert _mate_threats([b.fen()], actions("a4e4", "h2h3", "h2h4", "a4d4")) == {
+        "a4e4": 800
+    }
 
 
 def test_flight_bonus_is_for_a_boxed_in_king_and_an_advance():
