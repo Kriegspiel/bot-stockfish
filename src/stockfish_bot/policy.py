@@ -155,6 +155,9 @@ def ranked_actions_with_engine(
     threatened = [_attacked_queens(board) for board in boards]
     if sum(map(bool, threatened)) * 3 < len(boards):
         threatened = [0] * len(boards)
+    # Sparse pools and positions where the queen is already under
+    # pressure make a supposedly free exchange particularly unreliable.
+    cautious = len(boards) < 8 or any(threatened)
     for i, board in enumerate(boards):
         legal = [move for move in board.generate_legal_moves() if move in moves]
         if not legal:
@@ -170,7 +173,7 @@ def ranked_actions_with_engine(
                 missing_multipv_margin=config.missing_multipv_margin,
             )
         outcomes.append({
-            moves[m]: (_tactics(board, m, config.weights, threatened[i]), scores.get(m)) for m in legal
+            moves[m]: (_tactics(board, m, config.weights, threatened[i], cautious), scores.get(m)) for m in legal
         })
     if not outcomes:
         return fallback
@@ -274,7 +277,9 @@ def _attacked_queens(board: chess.Board) -> int:
     )
 
 
-def _tactics(board: chess.Board, move: chess.Move, weights: Weights, threatened: int = 0) -> float:
+def _tactics(
+    board: chess.Board, move: chess.Move, weights: Weights, threatened: int = 0, cautious: bool = True
+) -> float:
     """Captures disclose a square. Pawn tries make even a quiet sacrifice easy to find."""
     color = board.turn
     source, target = move.from_square, move.to_square
@@ -290,12 +295,17 @@ def _tactics(board: chess.Board, move: chess.Move, weights: Weights, threatened:
     # is only a guess. A tiny pool can miss every potential defender.
     # Keep the ordinary exchange score against the last enemy piece.
     risk = 0
-    if not protected and not move.promotion and captured and board.occupied_co[not color].bit_count() > 2:
-        if moved == chess.QUEEN and not board.is_pinned(color, source):
-            reward = min(reward, PIECE_VALUES[chess.BISHOP])
-            risk = PIECE_VALUES[moved]
-        elif moved == chess.ROOK:
-            risk = 0.4 * (PIECE_VALUES[moved] - 150)
+    if (
+        cautious
+        and moved == chess.QUEEN
+        and captured
+        and not protected
+        and not move.promotion
+        and board.occupied_co[not color].bit_count() > 2
+        and not board.is_pinned(color, source)
+    ):
+        reward = min(reward, PIECE_VALUES[chess.BISHOP])
+        risk = PIECE_VALUES[moved]
     score = weights.capture * reward - weights.exposure * risk
     if danger and moved != chess.KING:
         bargain = danger & (board.kings | board.pawns)
@@ -435,7 +445,7 @@ def _attempt_plan(
     # scores from refuted positions. Defer routes with material danger.
     def unsafe(uci: str) -> bool:
         risks = [row[uci][0] for row in outcomes if uci in row]
-        return bool(risks) and sum(risks) / len(risks) < -150
+        return bool(risks) and sum(risks) / len(risks) < -400
 
     risky = {uci for uci in remaining if unsafe(uci)}
     while outcomes and remaining:

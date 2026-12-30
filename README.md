@@ -33,8 +33,9 @@ locally without an LLM, external evaluation service or game database.
 3. Score moves relative to the best Stockfish line on each analyzed board.
    Cap the impact of a single line. Account for recaptures, exposure,
    promotion races and repeated routes. Discount undefended queen captures
-   when the victim or its defenders are uncertain. If at least a third of
-   sampled positions show an attacked queen, test whether each alternative
+   when fewer than eight samples survive or at least a third show an
+   attacked queen. A pinned queen can still take the pinning piece. When
+   the threat reaches that one-third threshold, test whether each defense
    still permits an immediate queen capture. Check a wider set of
    positions for mating captures near the king and back-rank attacks,
    including quiet rook moves and promotions. Plan retries using the boards

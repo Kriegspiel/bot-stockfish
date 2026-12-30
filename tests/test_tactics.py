@@ -130,3 +130,31 @@ def test_countercheck_that_prevents_the_capture_saves_a_stationary_queen():
     assert b.is_valid() and b.is_legal(move) and b.gives_check(move)
     assert _attacked_queens(b) == chess.BB_D1
     assert _tactics(b, move, WEIGHTS, _attacked_queens(b)) == _tactics(b, move, WEIGHTS)
+
+
+@pytest.mark.parametrize(
+    "count, attacked, expected",
+    [(7, 0, "d3d2"), (8, 0, "d3d4"), (9, 2, "d3d4"), (9, 3, "d3d2")],
+)
+def test_sparse_or_threatened_pool_changes_queen_capture_risk(
+    count, attacked, expected
+):
+    from stockfish_bot.policy import StockfishConfig, ranked_actions_with_engine
+
+    # Under the same neutral engine evaluation, a queen can take a free
+    # knight in a broad pool. A sparse pool or a bishop bearing on d3
+    # in one third of samples warrants the protected retreat to d2.
+    safe = "b3k3/7p/8/8/3n4/3Q4/8/2K4R w - - 0 1"
+    danger = "4k3/7p/8/5b2/3n4/3Q4/8/2K4R w - - 0 1"
+    assert chess.Board(safe).is_valid() and chess.Board(danger).is_valid()
+    belief = BeliefState(
+        color=chess.WHITE,
+        visible_fen="8/8/8/8/8/3Q4/8/2K4R w - - 0 1",
+        legal_actions=("d3d2", "d3d4"),
+        positions=(safe,) * (count - attacked) + (danger,) * attacked,
+        ply=42,
+    )
+    order = ranked_actions_with_engine(
+        belief, engine=None, config=StockfishConfig(sample_count=0)
+    )
+    assert order[0] == expected
