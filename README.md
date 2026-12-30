@@ -33,11 +33,14 @@ locally without an LLM, external evaluation service or game database.
 3. Score moves relative to the best Stockfish line on each analyzed board.
    Cap the impact of a single line. Account for recaptures, exposure,
    promotion races and repeated routes. Discount undefended queen captures
-   when the victim or its defenders are uncertain. Check a wider set of
+   when the victim or its defenders are uncertain. If at least a third of
+   sampled positions show an attacked queen, test whether each alternative
+   still permits an immediate queen capture. Check a wider set of
    positions for mating captures near the king and back-rank attacks,
    including quiet rook moves and promotions. Plan retries using the boards
-   where earlier attempts failed. If all are ruled out, retain the initial
-   ranking of the remaining attempts. All attempts come from the API list.
+   where earlier attempts failed. If all are ruled out, return to the
+   public fallback order and defer moves that risk heavy material losses.
+   All attempts come from the API list.
 4. With a rook or queen against a lone king, track possible king squares and
    compare the worst referee replies. Avoid capture of the mating piece and
    stalemate. The approach draws on [progress through uncertainty](https://www.cs.unibo.it/cianca/wwwpages/chesssite/kriegspiel/progress.pdf)

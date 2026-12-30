@@ -152,6 +152,9 @@ def ranked_actions_with_engine(
     moves = {m: uci for uci in fallback if (m := parse_move(uci))}
     limit = chess.engine.Limit(depth=config.depth, time=seconds if seconds > 0 else None)
     outcomes = []
+    threatened = [_attacked_queens(board) for board in boards]
+    if sum(map(bool, threatened)) * 3 < len(boards):
+        threatened = [0] * len(boards)
     for i, board in enumerate(boards):
         legal = [move for move in board.generate_legal_moves() if move in moves]
         if not legal:
@@ -166,7 +169,9 @@ def ranked_actions_with_engine(
                 multipv=config.multipv,
                 missing_multipv_margin=config.missing_multipv_margin,
             )
-        outcomes.append({moves[m]: (_tactics(board, m, config.weights), scores.get(m)) for m in legal})
+        outcomes.append({
+            moves[m]: (_tactics(board, m, config.weights, threatened[i]), scores.get(m)) for m in legal
+        })
     if not outcomes:
         return fallback
     bonuses = _route_bonuses(belief, visible, moves, config.weights)
@@ -260,7 +265,16 @@ def _sample_scores(
     return {move: max(-450.0, scores.get(move, floor) - best) for move in root_moves}
 
 
-def _tactics(board: chess.Board, move: chess.Move, weights: Weights) -> float:
+def _attacked_queens(board: chess.Board) -> int:
+    color = board.turn
+    return sum(
+        chess.BB_SQUARES[square]
+        for square in chess.scan_forward(board.queens & board.occupied_co[color])
+        if board.is_attacked_by(not color, square)
+    )
+
+
+def _tactics(board: chess.Board, move: chess.Move, weights: Weights, threatened: int = 0) -> float:
     """Captures disclose a square. Pawn tries make even a quiet sacrifice easy to find."""
     color = board.turn
     source, target = move.from_square, move.to_square
@@ -276,15 +290,12 @@ def _tactics(board: chess.Board, move: chess.Move, weights: Weights) -> float:
     # is only a guess. A tiny pool can miss every potential defender.
     # Keep the ordinary exchange score against the last enemy piece.
     risk = 0
-    if not protected and not move.promotion and moved != chess.KING:
-        if captured and board.occupied_co[not color].bit_count() > 2:
-            if moved == chess.QUEEN:
-                reward = min(reward, PIECE_VALUES[chess.BISHOP])
-                risk = PIECE_VALUES[moved] - PIECE_VALUES[chess.PAWN]
-            else:
-                risk = 0.4 * max(0, PIECE_VALUES[moved] - 150)
-        elif not captured and moved in (chess.QUEEN, chess.ROOK):
-            risk = 0.07 * PIECE_VALUES[moved]
+    if not protected and not move.promotion and captured and board.occupied_co[not color].bit_count() > 2:
+        if moved == chess.QUEEN and not board.is_pinned(color, source):
+            reward = min(reward, PIECE_VALUES[chess.BISHOP])
+            risk = PIECE_VALUES[moved]
+        elif moved == chess.ROOK:
+            risk = 0.4 * (PIECE_VALUES[moved] - 150)
     score = weights.capture * reward - weights.exposure * risk
     if danger and moved != chess.KING:
         bargain = danger & (board.kings | board.pawns)
@@ -296,6 +307,14 @@ def _tactics(board: chess.Board, move: chess.Move, weights: Weights) -> float:
         if protected:
             value = max(0, value - (100 if bargain else 320))
         score -= value * weights.exposure * (1 if contact else 0.425)
+    # Compare a risky queen exchange with the cost of leaving her
+    # en prise. A block, countercheck or capture can also save her.
+    stationary = threatened & ~chess.BB_SQUARES[source]
+    if stationary:
+        board.push(move)
+        if any(board.generate_legal_captures(to_mask=stationary)):
+            score -= weights.exposure * PIECE_VALUES[chess.QUEEN]
+        board.pop()
     if board.occupied_co[not color].bit_count() <= 3:
         board.push(move)
         check = board.is_check()
@@ -373,7 +392,7 @@ def _route_bonuses(
             score += 0.55 * PIECE_VALUES[move.promotion]
         if piece == chess.PAWN:
             if move.from_square % 8 != move.to_square % 8:
-                score += 210 if opponent and opponent.pawn_tries else 110
+                score += 190 if opponent and opponent.pawn_tries else 110
             elif chess.BB_SQUARES[move.from_square] & shelter:
                 score += 135 if move.from_square % 8 in (0, 7) else 75
             rank = chess.square_rank(move.to_square)
@@ -412,15 +431,19 @@ def _attempt_plan(
         retry_cost = retry * (1 - len(accepted) / len(outcomes))
         return bonus + tactical + engine - retry_cost
 
-    # If every sampled world is contradicted by a refusal, retain the
-    # original evidence-based ordering for the untried alternatives.
-    remaining.sort(key=value, reverse=True)
+    # Once every sample has failed, prefer the public fallback over
+    # scores from refuted positions. Defer routes with material danger.
+    def unsafe(uci: str) -> bool:
+        risks = [row[uci][0] for row in outcomes if uci in row]
+        return bool(risks) and sum(risks) / len(risks) < -150
+
+    risky = {uci for uci in remaining if unsafe(uci)}
     while outcomes and remaining:
-        best = max(remaining, key=value) if plan else remaining[0]
+        best = max(remaining, key=value)
         remaining.remove(best)
         plan.append(best)
         outcomes = [row for row in outcomes if best not in row]
-    return _distinct_routes(plan + remaining)
+    return _distinct_routes(plan + sorted(remaining, key=risky.__contains__))
 
 
 def _distinct_routes(actions: Sequence[str]) -> tuple[str, ...]:

@@ -5,7 +5,7 @@ import pytest
 
 from stockfish_bot.belief import BeliefState
 from stockfish_bot.evidence import Event
-from stockfish_bot.policy import Weights, _mate_threats, _route_bonuses, _tactics
+from stockfish_bot.policy import Weights, _attacked_queens, _mate_threats, _route_bonuses, _tactics
 
 WEIGHTS = Weights()
 
@@ -62,9 +62,8 @@ def test_losing_the_only_mating_piece_is_costlier_than_losing_a_spare():
 
 
 def test_unguarded_queen_recapture_prices_a_possible_unseen_defender():
-    # Both surviving samples in seed 5402 missed a defender of d4. An
-    # unguarded Qxd4 should not score as winning a free rook.
-    b = chess.Board("4k3/8/8/8/3r4/3Q4/7p/3K3R w - - 0 1")
+    # Unlike the pinned queen in seed 5402, this queen can escape.
+    b = chess.Board("4k3/8/8/8/3r4/3Q4/7p/2K4R w - - 0 1")
     take = chess.Move.from_uci("d3d4")
     assert b.is_legal(take)
     assert _tactics(b, take, WEIGHTS) < 0
@@ -92,3 +91,32 @@ def test_announced_pawn_capture_beats_an_unsupported_quiet_retry():
     called = bonuses(b, moves, last=Event(False, pawn_tries=1))
     assert called["f2e3"] > ordinary["f2e3"]
     assert called["g1f3"] == ordinary["g1f3"]
+
+
+def test_pinned_queen_can_take_the_pinning_piece():
+    # The two surviving worlds in seed 5402 agree on the pin. No retreat
+    # saves the queen in the recorded game. Take material in return.
+    b = chess.Board("4r3/n1p1k3/p2p4/R2p4/3r4/3Q1P2/P4P1P/3K3R w - - 0 2")
+    assert b.is_valid() and b.is_pinned(b.turn, chess.D3)
+    assert _tactics(b, chess.Move.from_uci("d3d4"), WEIGHTS, _attacked_queens(b)) > 0
+
+
+def test_blocking_the_diagonal_can_save_an_attacked_queen():
+    # Seed 5403. The bishop on g4 can take on d1 after Bd2, but not f3.
+    b = chess.Board("r2qk2r/p1p1bpp1/2p5/3p2Np/3P2b1/2N5/PPP2PP1/R1BQR1K1 w kq - 0 13")
+    before = b.fen()
+    threatened = _attacked_queens(b)
+    assert threatened == chess.BB_D1
+    block, ignore = chess.Move.from_uci("f2f3"), chess.Move.from_uci("c1d2")
+    assert b.is_legal(block) and b.is_legal(ignore)
+    assert _tactics(b, block, WEIGHTS, threatened) == _tactics(b, block, WEIGHTS)
+    assert _tactics(b, ignore, WEIGHTS, threatened) < _tactics(b, ignore, WEIGHTS)
+    assert b.fen() == before and not b.move_stack
+
+
+def test_countercheck_that_prevents_the_capture_saves_a_stationary_queen():
+    b = chess.Board("4k3/p6p/8/8/6b1/8/5PP1/1K1Q3R w - - 0 1")
+    move = chess.Move.from_uci("h1e1")
+    assert b.is_valid() and b.is_legal(move) and b.gives_check(move)
+    assert _attacked_queens(b) == chess.BB_D1
+    assert _tactics(b, move, WEIGHTS, _attacked_queens(b)) == _tactics(b, move, WEIGHTS)
