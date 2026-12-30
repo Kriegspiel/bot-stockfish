@@ -231,3 +231,13 @@ def test_mate_threat_outside_engine_sample_beats_a_speculative_pawn_capture():
     moves = {chess.Move.from_uci(uci): uci for uci in ("d4e3", "d8e7")}
     # The queen defense prevents Qxf7# in the threatened world.
     assert _mate_threats([chess.STARTING_FEN, board.fen()], moves) == {"d4e3": 800}
+
+
+def test_refuted_pool_defers_material_danger_but_preserves_the_public_fallback():
+    from stockfish_bot.policy import _attempt_plan
+
+    # Refusal of e2e4 invalidates the only world. Avoid the exposed
+    # queen grab but keep a2b3 ahead of the former engine choice d2d4.
+    rows = [{"e2e4": (0, 0), "d1g4": (-500, -5), "d2d4": (0, -50)}]
+    order = _attempt_plan(["d1g4", "a2b3", "d2d4", "e2e4"], rows, {}, retry=65)
+    assert order == ("e2e4", "a2b3", "d2d4", "d1g4")
