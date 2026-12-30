@@ -1,3 +1,5 @@
+from unittest.mock import Mock, call, patch
+
 from stockfish_bot import api
 
 
@@ -72,3 +74,34 @@ def test_profile_opts_in_to_human_spectator_choices(monkeypatch):
     path, body = api.sync_bot_profile()
     assert path == "/bots/profile"
     assert body["follow_human_spectators"] is True
+
+
+def test_public_spectators_retry_only_failed_games_after_starting_play() -> None:
+    runners = {"g1": Mock(), "WLD123": Mock()}
+    scheduler = api.GameRunnerScheduler(poll_seconds=2, runner_factory=runners.__getitem__)
+    games = [
+        {"state": "active", "game_id": "g1", "rule_variant": "wild16"},
+        {"state": "active", "game_code": "WLD123", "rule_variant": "wild16"},
+        {"state": "active", "game_id": "unsupported", "rule_variant": "berkeley"},
+        {"state": "waiting", "game_id": "waiting"},
+        {"state": "completed", "game_id": "done"},
+    ]
+
+    def send(path, payload, *, timeout):
+        for runner in runners.values():
+            runner.start.assert_called_once()
+        if post.call_count == 1:
+            raise api.requests.Timeout()
+        return {"effective": "off"}
+
+    with patch.object(api, "post_json", side_effect=send) as post:
+        scheduler.reconcile(games)
+        assert scheduler.spectators_synced == {"g1"}
+        scheduler.reconcile(games)
+        scheduler.reconcile(games)
+        scheduler.reconcile([])
+
+    by_code = call("/game/WLD123/spectators", {"mode": "public"}, timeout=2)
+    by_id = call("/game/g1/spectators", {"mode": "public"}, timeout=2)
+    assert post.call_args_list == [by_code, by_id, by_code]
+    assert not scheduler.spectators_synced
