@@ -1,5 +1,11 @@
 # Release Notes
 
+## 0.2.2 — Public spectator preference
+
+The bot selects Public for its seat when it discovers an active game, including
+after a restart. The opponent can still limit or disable viewing. Failed
+requests retry on the next poll while play continues.
+
 ## 0.2.1 — Spectator consent
 
 The bot opts in to the human opponent’s spectator setting and individual approvals for each game. Spectating starts off.
