@@ -1,0 +1,342 @@
+"""Local, color-paired Wild 16 matches. Only the referee sees the game object.
+
+Run with ks-game on PYTHONPATH. Each policy runs in a fresh interpreter so
+two checkouts with identical Python package names cannot share any modules.
+Output is JSON Lines, one record per game followed by the batch summary.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import multiprocessing
+import random
+import sys
+import time
+from collections import Counter
+from contextlib import ExitStack, contextmanager
+from dataclasses import asdict
+from pathlib import Path
+
+import chess
+import chess.engine
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKSPACE = ROOT.parent.parent if ROOT.parent.name == "_worktrees" else ROOT.parent
+CHECKS = {
+    "CHECK_RANK": "Check on rank",
+    "CHECK_FILE": "Check on file",
+    "CHECK_LONG_DIAGONAL": "Check on long diagonal",
+    "CHECK_SHORT_DIAGONAL": "Check on short diagonal",
+    "CHECK_KNIGHT": "Check by knight",
+    "CHECK_DOUBLE": "Double check",
+}
+
+
+class Referee:
+    """Project the API's Wild 16 scoresheet, including private rejections."""
+
+    def __init__(self):
+        from kriegspiel.wild16 import Wild16Game
+
+        self.game = Wild16Game()
+        self.plies = 0
+        self.turns = {"white": [], "black": []}
+        self.logs = {"white": [], "black": []}
+        self.last_turn = {"white": 0, "black": 0}
+
+    def _record(self, viewer, ply, kind, messages, uci=None):
+        side = "white" if ply % 2 else "black"
+        own = viewer == side
+        prompt = "Move attempt" if own else "Opponent move"
+        status = kind == "status"
+        message = ("" if status else prompt + " — ") + " · ".join(messages)
+        turns = self.turns[viewer]
+        if len(turns) < (ply + 1) // 2:
+            turns.append({"turn": len(turns) + 1, "white": [], "black": []})
+        if not status:
+            self.last_turn[viewer] = len(turns)
+        turns[-1][side].append(
+            {
+                "kind": kind,
+                "actor": "self" if own else "opponent",
+                "prompt": None if status else prompt,
+                "message": message,
+                "messages": messages,
+                "move_uci": uci if own else None,
+                "question_type": None if status else "COMMON",
+            }
+        )
+        self.logs[viewer].append(
+            {
+                "ply": ply,
+                "announcement": message,
+                "special_announcement": None,
+                "capture_square": None,
+                "timestamp": None,
+            }
+        )
+
+    def state(self, game_id):
+        side = chess.COLOR_NAMES[self.game.turn]
+        board = self.game._build_players_board()
+        turns = self.turns[side]
+        return {
+            "game_id": game_id,
+            "state": "active",
+            "rule_variant": "wild16",
+            "your_color": side,
+            "turn": side,
+            "possible_actions": ["move"],
+            "move_number": self.plies + 1,
+            "ply_count": self.plies,
+            "your_fen": f"{board.board_fen()} {side[0]} - - 0 1",
+            "allowed_moves": sorted(m.chess_move.uci() for m in self.game.possible_to_ask),
+            "material_summary": asdict(self.game.public_material_summary),
+            "referee_log": self.logs[side],
+            "referee_turns": turns,
+            "scoresheet": {"viewer_color": side, "last_move_number": self.last_turn[side], "turns": turns},
+        }
+
+    def attempt(self, uci):
+        from kriegspiel.move import KriegspielMove, QuestionAnnouncement
+
+        side = chess.COLOR_NAMES[self.game.turn]
+        move = KriegspielMove(QuestionAnnouncement.COMMON, chess.Move.from_uci(uci))
+        if move not in self.game.possible_to_ask:
+            raise ValueError(f"{side} submitted an unavailable or repeated move: {uci}")
+        answer = self.game.ask_for(move)
+        special = answer.special_announcement.name
+        checks = [check.name for check in (answer.check_1, answer.check_2) if check is not None]
+        square = chess.square_name(answer.capture_at_square) if answer.capture_at_square is not None else None
+        captured = answer.captured_piece_announcement.name if answer.captured_piece_announcement else None
+        tries = answer.next_turn_pawn_tries
+        if not answer.move_done:
+            self._record(side, self.plies + 1, "illegal_move", ["Illegal move"], uci)
+        else:
+            self.plies += 1
+            messages = [f"{captured.title()} captured at {square.upper()}" if square else "Move complete"]
+            if special in CHECKS:
+                messages.append(CHECKS[special])
+                messages.extend(CHECKS[name] for name in checks)
+            for viewer in self.turns:
+                self._record(viewer, self.plies, "capture" if square else "move", messages, uci)
+                if tries is not None:
+                    notice = {0: "No pawn captures", 1: "1 pawn try"}.get(tries, f"{tries} pawn tries")
+                    self._record(viewer, self.plies + 1, "status", [notice])
+        return {
+            "move_done": answer.move_done,
+            "announcement": answer.main_announcement.name,
+            "checks": checks,
+            "special_announcement": None if special == "NONE" else special,
+            "capture_square": square,
+            "captured_piece_announcement": captured,
+            "next_turn_pawn_tries": tries,
+            "promotion_announced": None,
+            "turn": chess.COLOR_NAMES[self.game.turn],
+            "game_over": self.game.game_over,
+        }
+
+
+def _simple_moves(bot, state, rng):
+    priority = bot.priority_moves(state)
+    yield from priority
+    available = [m for m in state["allowed_moves"] if m not in priority]
+    groups = dict(bot.piece_move_groups(available))
+    while groups:
+        yield from groups.pop(bot.choose_geometric_item(list(groups), rng=rng))
+
+
+def _worker(conn, source, args, weights):
+    # Only state and the answers to this player's own attempts cross the pipe.
+    with conn, ExitStack() as stack:
+        if source == "simple":
+            sys.path.insert(0, str(WORKSPACE / "bot-simple-heuristics"))
+            import bot
+        elif source == "darkboard":
+            sys.path.insert(0, str(WORKSPACE / "bot-darkboard-mcts" / "src"))
+            from darkboard_mcts.api import serialize_belief
+            from darkboard_mcts.belief import BeliefState
+            from darkboard_mcts.evidence import restore_belief_snapshot
+            from darkboard_mcts.mcts import MCTSConfig
+            from darkboard_mcts.search import after_attempt, ranked_actions
+        elif source != "random":
+            src = Path(source).resolve() / "src"
+            sys.path.insert(0, str(src))
+            from stockfish_bot.belief import (
+                BeliefState,
+                apply_move_result_evidence,
+                restore_belief_snapshot,
+                serialize_belief,
+            )
+            from stockfish_bot.policy import StockfishConfig, ranked_actions_with_engine
+
+            if Path(sys.modules["stockfish_bot.policy"].__file__).resolve() != src / "stockfish_bot" / "policy.py":
+                raise ImportError(f"Unexpected policy import outside {src}")
+            overrides = {}
+            if weights is not None:
+                # Older checkouts have no Weights class. Only the offline tuner needs it.
+                from stockfish_bot.policy import Weights
+
+                overrides["weights"] = Weights(**weights)
+            engine = chess.engine.SimpleEngine.popen_uci(args.stockfish)
+            stack.callback(engine.quit)
+            engine.configure({"Threads": 1})
+        conn.send("ready")
+        snapshot = None
+        while request := conn.recv():
+            state, seed = request
+            if state["ply_count"] < 2:
+                snapshot = None
+            if source in ("random", "simple"):
+                rng = random.Random(seed)
+                if source == "simple":
+                    actions = _simple_moves(bot, state, rng)
+                else:
+                    actions = list(state["allowed_moves"])
+                    rng.shuffle(actions)
+            else:
+                belief = restore_belief_snapshot(BeliefState.from_api_state(state), snapshot)
+                if source == "darkboard":
+                    config = MCTSConfig(seed=seed, time_budget_seconds=args.darkboard_seconds)
+                    actions = ranked_actions(belief, config=config)
+                else:
+                    # Production starts a cold engine each turn. Avoid process startup
+                    # during benchmarks without transferring search history.
+                    engine.configure({"Clear Hash": None})
+                    config = StockfishConfig(
+                        random_seed=seed,
+                        depth=args.depth,
+                        sample_count=args.samples,
+                        time_limit_seconds=args.time_limit,
+                        multipv=args.multipv,
+                        **overrides,
+                    )
+                    actions = ranked_actions_with_engine(belief, engine=engine, config=config)
+            remaining = iter(actions)
+            while True:
+                uci = next(remaining, None)
+                if uci is None:
+                    raise RuntimeError(f"{source} exhausted its ranked attempts without a legal move")
+                conn.send(uci)
+                reply = conn.recv()
+                if source == "darkboard":
+                    belief = after_attempt(belief, uci, reply)
+                    if not reply["move_done"]:
+                        remaining = iter(ranked_actions(belief, config=config))
+                elif source not in ("random", "simple"):
+                    belief = apply_move_result_evidence(belief, uci=uci, result=reply)
+                if reply["move_done"]:
+                    if source not in ("random", "simple"):
+                        snapshot = serialize_belief(belief)
+                    break
+
+
+@contextmanager
+def player(source, args, *, weights=None):
+    paths = {
+        "simple": WORKSPACE / "bot-simple-heuristics" / "bot.py",
+        "darkboard": WORKSPACE / "bot-darkboard-mcts" / "src" / "darkboard_mcts" / "search.py",
+    }
+    path = paths.get(source, Path(source) / "src" / "stockfish_bot" / "policy.py")
+    if source != "random" and not path.is_file():
+        raise FileNotFoundError(f"Missing local policy {path}")
+    context = multiprocessing.get_context("spawn")
+    conn, child = context.Pipe()
+    worker = context.Process(target=_worker, args=(child, source, args, weights))
+    worker.start()
+    child.close()
+    try:
+        if conn.recv() != "ready":
+            raise RuntimeError("player failed to start")
+        yield conn
+        conn.send(None)
+    finally:
+        conn.close()
+        worker.join(timeout=5)
+        if worker.is_alive():
+            worker.terminate()
+            worker.join()
+    if worker.exitcode:
+        raise RuntimeError(f"{source} exited with code {worker.exitcode}")
+
+
+def play(players, candidate_color, seed, max_plies, *, moves=False):
+    referee = Referee()
+    retries = Counter(candidate=0, opponent=0)
+    elapsed = Counter(candidate=0.0, opponent=0.0)
+    history = []
+    outcome, reason = "capped", "max_plies"
+    for ply in range(max_plies):
+        state = referee.state(f"arena-{seed}")
+        who = "candidate" if state["turn"] == candidate_color else "opponent"
+        conn = players[who]
+        attempts = []
+        started = time.perf_counter()
+        conn.send((state, random.Random(f"{seed}-{ply}").getrandbits(64)))
+        while True:
+            uci = conn.recv()
+            elapsed[who] += time.perf_counter() - started
+            attempts.append(uci)
+            reply = referee.attempt(uci)
+            started = time.perf_counter()
+            conn.send(reply)
+            if reply["move_done"]:
+                break
+            retries[who] += 1
+        if moves:
+            history.append(attempts)
+        if reply["game_over"]:
+            reason = reply["special_announcement"]
+            if reason.startswith("CHECKMATE_"):
+                outcome = "win" if who == "candidate" else "loss"
+            elif reason.startswith("DRAW_"):
+                outcome = "draw"
+            else:
+                raise ValueError(f"unknown terminal result: {reason}")
+            break
+    return {
+        "seed": seed,
+        "candidate_color": candidate_color,
+        "outcome": outcome,
+        "reason": reason,
+        "plies": referee.plies,
+        "retries": retries,
+        "seconds": elapsed,
+        **({"attempts_by_ply": history} if moves else {}),
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--candidate", default=str(ROOT), help="candidate bot-stockfish checkout")
+    parser.add_argument("--opponent", default="random", help="bot-stockfish checkout, random, simple, or darkboard")
+    parser.add_argument("--pairs", type=int, default=1)
+    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--max-plies", type=int, default=400)
+    parser.add_argument("--depth", type=int, default=3)
+    parser.add_argument("--samples", type=int, default=2)
+    parser.add_argument("--multipv", type=int, default=8)
+    parser.add_argument("--time-limit", type=float, default=0.0, help="seconds per sample, zero for fixed depth")
+    parser.add_argument("--darkboard-seconds", type=float, default=0.1)
+    parser.add_argument("--stockfish", default="stockfish", help="local Stockfish UCI executable")
+    parser.add_argument("--moves", action="store_true", help="include attempts grouped by ply, accepted move last")
+    args = parser.parse_args()
+    if min(args.pairs, args.max_plies, args.depth, args.samples, args.multipv) < 1:
+        parser.error("counts and depth must be positive")
+    if args.time_limit < 0 or args.darkboard_seconds < 0:
+        parser.error("time limits must be nonnegative")
+    outcomes = Counter(win=0, loss=0, draw=0, capped=0)
+    with player(args.candidate, args) as candidate, player(args.opponent, args) as opponent:
+        for seed in range(args.seed, args.seed + args.pairs):
+            for color in ("white", "black"):
+                game = play(
+                    {"candidate": candidate, "opponent": opponent}, color, seed, args.max_plies, moves=args.moves
+                )
+                print(json.dumps(game), flush=True)
+                outcomes[game["outcome"]] += 1
+    print(json.dumps({"outcomes": outcomes, "completed": outcomes.total() - outcomes["capped"], "config": vars(args)}))
+
+
+if __name__ == "__main__":
+    main()
