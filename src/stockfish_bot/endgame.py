@@ -210,7 +210,11 @@ def rank_lone_king(belief: BeliefState) -> tuple[str, ...] | None:
 
     # The runner consumes one ordered list. Each subsequent attempt is needed
     # only if every previous one failed, which narrows the possible kings.
-    search = board.occupied.bit_count() <= 3 and (belief.seconds_left is None or belief.seconds_left >= 10)
+    search = (
+        board.occupied.bit_count() <= 4
+        and len(moves) <= 48
+        and (belief.seconds_left is None or belief.seconds_left >= 10)
+    )
     plan = []
     while moves:
         order = _rank(board, kings, moves, repeats, search)

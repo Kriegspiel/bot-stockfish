@@ -220,3 +220,14 @@ def test_fallback_uses_current_capture_only_and_recognizes_check_evasions():
     assert fallback_ranked_actions(belief)[0] == "b1a3"
     checked = replace(belief, events=(*belief.events, Event(True, "d2d3"), Event(False, checks=("CHECK_FILE",))))
     assert fallback_ranked_actions(checked)[0] == "e1f1"
+
+
+def test_mate_threat_outside_engine_sample_beats_a_speculative_pawn_capture():
+    from stockfish_bot.policy import _mate_threats
+
+    board = chess.Board()
+    for uci in ("g1f3", "d7d5", "e2e3", "e7e5", "f3e5", "d5d4", "d1f3"):
+        board.push_uci(uci)
+    moves = {chess.Move.from_uci(uci): uci for uci in ("d4e3", "d8e7")}
+    # The queen defense prevents Qxf7# in the threatened world.
+    assert _mate_threats([chess.STARTING_FEN, board.fen()], moves) == {"d4e3": 800}

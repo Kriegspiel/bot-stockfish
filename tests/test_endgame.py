@@ -178,3 +178,22 @@ def test_stalemate_risk_extends_to_positions_with_a_blocked_pawn():
     moves = {chess.Move.from_uci(uci): uci for uci in ("g4c8", "e3e1")}
     scores = king_mobility_scores(board, moves)
     assert scores["g4c8"] < 0 < scores["e3e1"]
+
+
+def test_small_mixed_army_looks_past_a_quiet_cycle(monkeypatch):
+    from stockfish_bot import endgame
+
+    belief = position("8/8/8/8/B3K3/3N4/8/2R5 w - - 0 1")
+    evaluate = endgame._evaluate
+    visited = set()
+
+    def record(board, kings, move):
+        visited.add(board.board_fen())
+        return evaluate(board, kings, move)
+
+    monkeypatch.setattr(endgame, "_evaluate", record)
+    assert rank_lone_king(belief)
+    assert len(visited) > 1
+    visited.clear()
+    assert rank_lone_king(replace(belief, seconds_left=6))
+    assert len(visited) == 1

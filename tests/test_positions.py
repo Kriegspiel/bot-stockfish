@@ -206,3 +206,30 @@ def test_knight_check_can_reveal_a_promotion_that_was_never_announced():
     )
     boards = sample_hypothesis_boards(belief, count=8, rng=random.Random(1))
     assert boards and all(b.knights & b.checkers_mask() for b in boards)
+
+
+def test_contradicted_opening_replays_before_synthesizing_a_replacement():
+    # With three hidden White moves before ...d4, a pawn try after that
+    # push is strong evidence. A narrow sample can miss every explanation.
+    belief = replace(
+        opening("black"),
+        game_id="arena-2306",
+        legal_actions=("d4c3", "d4e3", "d8e7"),
+        visible_fen="rnbqkbnr/ppp2ppp/8/8/3p4/8/8/8 b - - 0 1",
+        events=(
+            Event(False, pawn_tries=0),
+            Event(True, "d7d5", pawn_tries=0),
+            Event(False, pawn_tries=0),
+            Event(True, "e7e5", pawn_tries=0),
+            Event(False, capture_square=chess.E5, captured_kind="PAWN", pawn_tries=0),
+            Event(True, "d5d4", pawn_tries=1),
+            Event(False, pawn_tries=1),
+        ),
+    )
+    boards = track_positions(belief, None)
+    assert 0 < len(boards) <= POOL_SIZE
+    assert all(chess.Board(fen).fullmove_number == 4 for fen in boards)
+    actual = chess.Board()
+    for uci in ("g1f3", "d7d5", "e2e3", "e7e5", "f3e5", "d5d4", "d1f3"):
+        actual.push_uci(uci)
+    assert actual.board_fen() in {chess.Board(fen).board_fen() for fen in boards}

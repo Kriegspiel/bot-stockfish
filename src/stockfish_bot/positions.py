@@ -117,20 +117,22 @@ def _key(board: chess.Board) -> tuple:
     )
 
 
-def _advance(boards: list[chess.Board], event: Event, color: chess.Color, rng: random.Random) -> list[chess.Board]:
+def _advance(
+    boards: list[chess.Board], event: Event, color: chess.Color, rng: random.Random, limit: int = POOL_SIZE
+) -> list[chess.Board]:
     rng.shuffle(boards)
-    quota = max(2, (POOL_SIZE + len(boards) - 1) // len(boards))
+    quota = max(2, (limit + len(boards) - 1) // len(boards))
     # A breadth-first pass keeps several parents represented even on quiet
     # turns when almost every continuation matches the observation.
     streams = [_children(b, event, rng, quota) for b in boards if (b.turn == color) == event.ours]
     unique = {}
-    while streams and len(unique) < POOL_SIZE:
+    while streams and len(unique) < limit:
         active = []
         for stream in streams:
             child = next(stream, None)
             if child is not None:
                 unique[_key(child)] = child
-                if len(unique) == POOL_SIZE:
+                if len(unique) == limit:
                     break
                 active.append(stream)
         streams = active
@@ -179,6 +181,22 @@ def track_positions(belief: BeliefState, snapshot: Mapping[str, Any] | None) -> 
             break
         prior = boards
         boards = _advance(boards, event, belief.color, rng)
+
+    # Early contradictions often have very few explanations. Replay a
+    # wider opening tree once before relaxing any historical constraints.
+    if (
+        not boards
+        and 0 < len(belief.events) <= 10
+        and sum(e.move_done for e in belief.events) <= 7
+        and (belief.seconds_left is None or belief.seconds_left >= 10)
+    ):
+        boards = [chess.Board()]
+        for event in belief.events:
+            boards = _advance(boards, event, belief.color, rng, limit=512)
+            if not boards:
+                break
+        if len(boards) > POOL_SIZE:
+            boards = rng.sample(boards, POOL_SIZE)
 
     last = latest_move(belief)
     failed = rejected_moves(belief)

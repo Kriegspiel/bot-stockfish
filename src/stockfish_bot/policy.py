@@ -6,7 +6,7 @@ import logging
 import os
 import random
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import chess
@@ -143,6 +143,8 @@ def ranked_actions_with_engine(
             return fallback
         samples = min(samples, 2 if belief.seconds_left < 10 else 8)
         seconds = min(seconds or 1, belief.seconds_left * 0.05 / samples)
+    if belief.positions is None:
+        belief = replace(belief, positions=track_positions(belief, None))
     boards = sample_hypothesis_boards(belief, count=max(16, samples), rng=random.Random(seed))
     if not boards:
         return fallback
@@ -168,7 +170,51 @@ def ranked_actions_with_engine(
     if not outcomes:
         return fallback
     bonuses = _route_bonuses(belief, visible, moves, config.weights)
+    if belief.seconds_left is None or belief.seconds_left >= 10:
+        for uci, penalty in _mate_threats(belief.positions, moves).items():
+            bonuses[uci] -= penalty
     return _attempt_plan(fallback, outcomes, bonuses, config.weights.retry)
+
+
+def _mate_threats(positions: Sequence[str], moves: Mapping[chess.Move, str]) -> dict[str, float]:
+    """Catch mate threats that the small engine subsample can easily miss.
+
+    Only investigate captures next to our king that would mate after a
+    pass. Check each threat again after the real candidate move.
+    """
+    threats = 0
+    losses = {}
+    for fen in positions:
+        board = chess.Board(fen)
+        if board.is_check():
+            continue
+        ring = chess.BB_KING_ATTACKS[board.king(board.turn)]
+        board.push(chess.Move.null())
+        replies = []
+        for reply in board.generate_legal_captures(to_mask=ring):
+            board.push(reply)
+            if board.is_checkmate():
+                replies.append(reply)
+            board.pop()
+        board.pop()
+        if not replies:
+            continue
+        threats += 1
+        for move in board.generate_legal_moves():
+            if move not in moves:
+                continue
+            board.push(move)
+            for reply in replies:
+                if board.is_legal(reply):
+                    board.push(reply)
+                    mate = board.is_checkmate()
+                    board.pop()
+                    if mate:
+                        uci = moves[move]
+                        losses[uci] = losses.get(uci, 0) + 1
+                        break
+            board.pop()
+    return {uci: 800.0 * count / threats for uci, count in losses.items()}
 
 
 def sample_hypothesis_boards(
@@ -328,9 +374,9 @@ def _attempt_plan(
         accepted = [row[uci] for row in outcomes if uci in row]
         bonus = bonuses.get(uci, 0.0)
         if not accepted:
-            # A positive pawn hint or a known recapture can still justify
-            # an attempt when the finite pool missed the relevant world.
-            return bonus - (175 if bonus > 0 else 1000)
+            # Leave room for a high-value recapture or promotion missed
+            # by the finite pool. Avoid probing every empty pawn diagonal.
+            return bonus - (175 if bonus >= 200 else 1000)
         tactical = sum(t for t, _ in accepted) / len(accepted)
         analysed = [s for _, s in accepted if s is not None]
         engine = sum(analysed) / len(analysed) if analysed else -80
