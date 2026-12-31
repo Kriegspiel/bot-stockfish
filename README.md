@@ -65,12 +65,11 @@ any of the three rulesets can still finish.
    Stockfish samples to consider a blockade or a capture on the predicted
    promotion square.
 
-   In Wild 16, keep a second slot available for an enemy pawn attack on
-   a queen or rook. Check whether the capture remains legal after each
-   defense, including pins and counterchecks. Plan retries using the
-   boards where earlier attempts failed. Charge blind Berkeley pawn
-   captures and moves supported only outside the Stockfish sample for
-   the expected refusals per success.
+   When in check, account for the cost of interposing a queen or rook
+   on a line the checker already attacks. In the fallback, prefer a
+   king escape to an unconfirmed major-piece block.
+   Plan retries using the boards where earlier attempts failed. Charge
+   blind Berkeley pawn captures for the expected refusals per success.
    If the samples run out, return to the public fallback order and defer
    moves that risk heavy material losses. In either order, prioritize
    possible check evasions. Outside check, defer longer moves along

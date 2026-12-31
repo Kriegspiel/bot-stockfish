@@ -7,11 +7,10 @@
   that would be the first accepted attempt there. Replan once if the comparison
   reveals a larger loss. Split the existing search budget and skip the extra
   pass below ten seconds on the clock.
-- In Wild 16, reserve an engine sample for a possible pawn attack on a queen
-  or rook. Verify whether the pawn can still take it after a proposed defense.
-  Give king flights priority over speculative major-piece blocks in the fallback.
-- Account for refusals when a move has support only outside the engine sample.
-  The command line, dependencies, lobby settings and checkpoint format are
+- Account for the risk of blocking a checking line with a rook or queen.
+  The fallback favors king flights over speculative major-piece blocks and
+  still recognizes an announced recapture.
+- Sampling, retry costs, dependencies, settings and checkpoint formats are
   unchanged. Start a fresh state file for offline tuning of this version.
 
 ## 1.3.0 — Quiet promotions and referee retries

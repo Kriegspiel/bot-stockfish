@@ -152,13 +152,7 @@ def ranked_actions_with_engine(
         belief = replace(belief, positions=track_positions(belief, None))
     runner = runner_square(belief)
     ample_time = belief.seconds_left is None or belief.seconds_left >= 10
-    boards = sample_hypothesis_boards(
-        belief,
-        count=max(16, samples),
-        rng=random.Random(seed),
-        runner=runner,
-        screen_pawns=belief.ruleset == "wild16" and ample_time and samples >= 2,
-    )
+    boards = sample_hypothesis_boards(belief, count=max(16, samples), rng=random.Random(seed), runner=runner)
     if not boards:
         return fallback
 
@@ -194,11 +188,8 @@ def ranked_actions_with_engine(
             scores = _relative_scores(lines, legal, config.missing_multipv_margin)
             if review and lines:
                 reviews.append((len(outcomes), board, lines))
-        at_risk = threatened[i]
-        if belief.ruleset == "wild16":
-            at_risk |= _pawn_threats(board)
         outcomes.append(
-            {moves[m]: (_tactics(board, m, config.weights, at_risk, cautious), scores.get(m)) for m in legal}
+            {moves[m]: (_tactics(board, m, config.weights, threatened[i], cautious), scores.get(m)) for m in legal}
         )
     if not outcomes:
         return fallback
@@ -304,28 +295,16 @@ def sample_hypothesis_boards(
     count: int,
     rng: random.Random,
     runner: chess.Square | None = None,
-    screen_pawns: bool = False,
 ) -> tuple[chess.Board, ...]:
     fens = belief.positions if belief.positions is not None else track_positions(belief, None)
-    if runner is None and not screen_pawns:
+    if runner is None:
         return tuple(chess.Board(fen) for fen in rng.sample(fens, max(0, min(count, len(fens)))))
+    # Reserve one existing UCI slot for the fastest plausible advance.
     boards = [chess.Board(fen) for fen in rng.sample(fens, len(fens))]
-    slot = 0
-    if runner is not None:
-        for i, board in enumerate(boards):
-            if _has_runner(board, runner):
-                boards[0], boards[i] = board, boards[0]
-                slot = 1
-                break
-    if screen_pawns and slot < len(boards):
-        # A Wild 16 pawn try makes even a quiet attack easy to find.
-        # Keep the promotion slot and sample at most one extra danger.
-        def danger(i: int) -> int:
-            threats = _pawn_threats(boards[i])
-            return 2 if threats & boards[i].queens else int(bool(threats))
-
-        i = max(range(slot, len(boards)), key=danger)
-        boards[slot], boards[i] = boards[i], boards[slot]
+    for i, board in enumerate(boards):
+        if _has_runner(board, runner):
+            boards[0], boards[i] = board, boards[0]
+            break
     return tuple(boards[: max(0, count)])
 
 
@@ -393,16 +372,6 @@ def _review_plan(
     return changed
 
 
-def _pawn_threats(board: chess.Board) -> int:
-    majors = (board.queens | board.rooks) & board.occupied_co[board.turn]
-    enemy_pawns = board.pawns & board.occupied_co[not board.turn]
-    return sum(
-        chess.BB_SQUARES[square]
-        for square in chess.scan_forward(majors)
-        if chess.BB_PAWN_ATTACKS[board.turn][square] & enemy_pawns
-    )
-
-
 def _attacked_queens(board: chess.Board) -> int:
     color = board.turn
     return sum(
@@ -452,7 +421,7 @@ def _tactics(
         if protected:
             value = max(0, value - (100 if bargain else 320))
         score -= value * weights.exposure * (1 if contact else 0.425)
-    # A pin, countercheck or capture can save a stationary major piece.
+    # A pin, countercheck or capture can save a stationary queen.
     stationary = threatened & ~chess.BB_SQUARES[source]
     if stationary:
         # A checking slider already controls the blocking square.
@@ -597,9 +566,9 @@ def _attempt_plan(
         analysed = [s for _, s in accepted if s is not None]
         engine = sum(analysed) / len(analysed) if analysed else -80
         retry_cost = retry * (1 - len(accepted) / len(outcomes))
-        if not analysed or uci in probes:
-            # Price refusals per success when a route has no UCI support
-            # or Berkeley offers a blind diagonal.
+        if uci in probes:
+            # Berkeley offers every blind diagonal. Charge the expected
+            # refusals per success, not just the risk of one rejection.
             retry_cost *= len(outcomes) / len(accepted)
         return bonus + tactical + engine - retry_cost
 

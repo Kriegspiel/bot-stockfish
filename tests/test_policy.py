@@ -387,33 +387,6 @@ def test_review_uses_first_supported_retry_and_caps_a_mating_loss():
     assert outcomes == [{"e2e4": (100, -450), "d2d4": (0, 0)}]
 
 
-def test_wild_pawn_threat_and_fast_promotion_fit_in_two_samples():
-    from stockfish_bot.policy import _pawn_threats
-
-    quiet = "6k1/8/8/8/4R3/8/8/6K1 w - - 0 1"
-    danger = "6k1/8/8/3p4/4R3/8/8/6K1 w - - 0 1"
-    runner = "6k1/8/8/8/4R3/7p/8/6K1 w - - 0 1"
-    belief = BeliefState(
-        color=chess.WHITE,
-        visible_fen="8/8/8/8/4R3/8/8/6K1 w - - 0 1",
-        positions=(quiet,) * 62 + (danger, runner),
-        legal_actions=("e4e5", "g1h1"),
-    )
-    boards = sample_hypothesis_boards(belief, count=2, rng=random.Random(2), runner=chess.H3, screen_pawns=True)
-    assert [b.fen() for b in boards] == [runner, danger]
-    assert _pawn_threats(boards[1]) == chess.BB_E4
-    assert _pawn_threats(boards[1].mirror()) == chess.BB_E5
-
-
-def test_speculative_capture_without_an_engine_witness_needs_broader_support():
-    from stockfish_bot.policy import _attempt_plan
-
-    quiet = {"b1c3": (0, 0)}
-    rare = {"b1c3": (0, None), "h1h8": (300, None)}
-    assert _attempt_plan(("h1h8", "b1c3"), [quiet] * 7 + [rare], {}, 65)[0] == "b1c3"
-    assert _attempt_plan(("h1h8", "b1c3"), [quiet] + [rare] * 7, {}, 65)[0] == "h1h8"
-
-
 def test_fallback_prefers_a_king_flight_to_an_unconfirmed_major_block():
     from dataclasses import replace
 
