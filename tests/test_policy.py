@@ -2,6 +2,7 @@ import random
 
 import chess
 import chess.engine
+import pytest
 
 from stockfish_bot.belief import BeliefState
 from stockfish_bot.policy import (
@@ -125,19 +126,19 @@ def test_rejection_plan_conditions_second_attempt_on_the_first_failing():
 
 
 def test_partial_multipv_in_lost_world_cannot_prefer_illegality():
-    from stockfish_bot.policy import _attempt_plan, _sample_scores
+    from stockfish_bot.policy import _attempt_plan, _relative_scores, _sample_scores
 
     board = chess.Board()
     engine = FakeEngine({"e2e4": -1200, "d2d4": -1300})
     moves = [chess.Move.from_uci(uci) for uci in engine.scores]
-    scores = _sample_scores(
+    lines = _sample_scores(
         board=board,
         root_moves=moves,
         engine=engine,
         limit=chess.engine.Limit(depth=1),
         multipv=1,
-        missing_multipv_margin=50,
     )
+    scores = _relative_scores(lines, moves, 50)
     assert scores == {moves[0]: 0.0, moves[1]: -50.0}
     rows = [{m.uci(): (0, value) for m, value in scores.items()}]
     order = _attempt_plan(["a2b3", "d2d4", "e2e4"], rows, {}, retry=65)
@@ -326,3 +327,104 @@ def test_rare_quiet_promotion_reaches_stockfish_within_short_clock_budget():
     engine = RecordingEngine({})
     assert ranked_actions(belief, config=config, engine_factory=lambda _: engine) == ("h8f8", "h8h4")
     assert calls == [(promoted, 0.125), (quiet, 0.125)]
+
+
+@pytest.mark.parametrize(
+    "clock,complete,first,seconds",
+    [
+        (100, True, "a1a2", [0.035, 0.015]),
+        (100, False, "f3e5", [0.035, 0.015]),
+        (7, True, "f3e5", [0.05]),
+    ],
+)
+def test_review_uses_the_same_budget_and_requires_both_scores(clock, complete, first, seconds):
+    # MultiPV initially omits Nxe5. Taking the pawn more than offsets
+    # the estimated 55 cp gap, but a direct comparison loses 500 cp.
+    calls = []
+
+    class PairEngine(FakeEngine):
+        def analyse(self, board, limit, *, root_moves, multipv):
+            calls.append((limit.time, {move.uci() for move in root_moves}))
+            assert multipv == 2
+            if len(calls) == 2:
+                self.scores = {"a1a2": 700, "f3e5": 200}
+                if not complete:
+                    multipv = 1
+            return super().analyse(board, limit, root_moves=root_moves, multipv=multipv)
+
+    engine = PairEngine({"a1a2": 30, "a1b1": 25, "f3e5": 0})
+    belief = BeliefState(
+        color=chess.WHITE,
+        visible_fen="8/8/8/8/8/5N2/8/R5K1 w - - 0 1",
+        positions=("6k1/8/8/4p3/8/5N2/8/R5K1 w - - 0 1",),
+        legal_actions=("a1a2", "a1b1", "f3e5"),
+        seconds_left=clock,
+    )
+    order = ranked_actions(belief, config=StockfishConfig(multipv=2), engine_factory=lambda _: engine)
+    assert order[0] == first
+    assert set(order) == set(belief.legal_actions)
+    assert [s for s, _ in calls] == pytest.approx(seconds)
+    assert calls[0][1] == set(order)
+    if len(calls) == 2:
+        assert calls[1][1] == {"a1a2", "f3e5"}
+
+
+def test_review_uses_first_supported_retry_and_caps_a_mating_loss():
+    from stockfish_bot.policy import _review_plan
+
+    board = chess.Board()
+    anchor = chess.Move.from_uci("d2d4")
+    outcomes = [{"e2e4": (100, -55), "d2d4": (0, 0)}]
+    engine = FakeEngine({"d2d4": 20, "e2e4": -10000})
+    # The first attempt fails on this board. Only d4 and e4 are relevant.
+    assert _review_plan(
+        engine,
+        chess.engine.Limit(depth=1),
+        [(0, board, {anchor: 20})],
+        ("a2b3", "e2e4", "d2d4"),
+        outcomes,
+    )
+    assert outcomes == [{"e2e4": (100, -450), "d2d4": (0, 0)}]
+
+
+def test_wild_pawn_threat_and_fast_promotion_fit_in_two_samples():
+    from stockfish_bot.policy import _pawn_threats
+
+    quiet = "6k1/8/8/8/4R3/8/8/6K1 w - - 0 1"
+    danger = "6k1/8/8/3p4/4R3/8/8/6K1 w - - 0 1"
+    runner = "6k1/8/8/8/4R3/7p/8/6K1 w - - 0 1"
+    belief = BeliefState(
+        color=chess.WHITE,
+        visible_fen="8/8/8/8/4R3/8/8/6K1 w - - 0 1",
+        positions=(quiet,) * 62 + (danger, runner),
+        legal_actions=("e4e5", "g1h1"),
+    )
+    boards = sample_hypothesis_boards(belief, count=2, rng=random.Random(2), runner=chess.H3, screen_pawns=True)
+    assert [b.fen() for b in boards] == [runner, danger]
+    assert _pawn_threats(boards[1]) == chess.BB_E4
+    assert _pawn_threats(boards[1].mirror()) == chess.BB_E5
+
+
+def test_speculative_capture_without_an_engine_witness_needs_broader_support():
+    from stockfish_bot.policy import _attempt_plan
+
+    quiet = {"b1c3": (0, 0)}
+    rare = {"b1c3": (0, None), "h1h8": (300, None)}
+    assert _attempt_plan(("h1h8", "b1c3"), [quiet] * 7 + [rare], {}, 65)[0] == "b1c3"
+    assert _attempt_plan(("h1h8", "b1c3"), [quiet] + [rare] * 7, {}, 65)[0] == "h1h8"
+
+
+def test_fallback_prefers_a_king_flight_to_an_unconfirmed_major_block():
+    from dataclasses import replace
+
+    from stockfish_bot.evidence import Event
+
+    belief = BeliefState(
+        color=chess.WHITE,
+        visible_fen="8/8/8/8/Q7/8/8/3K4 w - - 0 1",
+        legal_actions=("a4d4", "d1c1"),
+        events=(Event(False, checks=("CHECK_FILE",)),),
+    )
+    assert fallback_ranked_actions(belief)[0] == "d1c1"
+    recapture = Event(False, checks=("CHECK_FILE",), capture_square=chess.D4)
+    assert fallback_ranked_actions(replace(belief, events=(recapture,)))[0] == "a4d4"

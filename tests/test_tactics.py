@@ -132,6 +132,29 @@ def test_countercheck_that_prevents_the_capture_saves_a_stationary_queen():
     assert _tactics(b, move, WEIGHTS, _attacked_queens(b)) == _tactics(b, move, WEIGHTS)
 
 
+@pytest.mark.parametrize("piece,value", [("Q", 900), ("R", 500)])
+def test_stationary_major_attacked_by_pawn_can_be_saved_by_a_pin(piece, value):
+    from stockfish_bot.policy import _pawn_threats
+
+    board = chess.Board(f"3k4/p7/8/3p4/4{piece}3/8/8/R5K1 w - - 0 1")
+    threats = _pawn_threats(board)
+    before = board.fen()
+    assert board.is_valid() and threats == chess.BB_E4
+    pin = chess.Move.from_uci("a1d1")
+    wait = chess.Move.from_uci("g1h1")
+    assert _tactics(board, pin, WEIGHTS, threats) == _tactics(board, pin, WEIGHTS)
+    assert _tactics(board, wait, WEIGHTS, threats) == _tactics(board, wait, WEIGHTS) - value * WEIGHTS.exposure
+    assert board.fen() == before
+
+
+def test_interposing_a_major_on_the_checking_line_costs_more_than_a_quiet_attack():
+    block = chess.Move.from_uci("a2d2")
+    checked = chess.Board("3rk3/pp6/8/8/8/8/Q7/3K4 w - - 0 1")
+    quiet = chess.Board("3rk3/pp6/8/8/8/8/Q7/4K3 w - - 0 1")
+    assert checked.is_check() and checked.is_legal(block) and quiet.is_legal(block)
+    assert _tactics(checked, block, WEIGHTS) < _tactics(quiet, block, WEIGHTS) < 0
+
+
 @pytest.mark.parametrize(
     "count, attacked, expected",
     [(7, 0, "d3d2"), (8, 0, "d3d4"), (9, 2, "d3d4"), (9, 3, "d3d2")],
