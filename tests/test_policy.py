@@ -525,3 +525,70 @@ def test_king_probe_cost_cannot_promote_a_major_piece_block():
     )
     order = ranked_actions(belief, config=StockfishConfig(random_seed=12), engine_factory=lambda _: FakeEngine({}))
     assert order[0] == "e1e2"
+
+
+@pytest.mark.parametrize("ruleset", ["wild16", "cincinnati", "berkeley"])
+@pytest.mark.parametrize("seconds", [2, 5, 60])
+def test_recapture_bonus_does_not_promote_a_blocked_pawn_push(ruleset, seconds):
+    from stockfish_bot.evidence import Event
+
+    belief = BeliefState(
+        color=chess.WHITE,
+        visible_fen="8/8/8/8/3P4/8/8/1N2K3 w - - 0 1",
+        positions=("4k3/8/8/3p4/3P4/8/8/1N2K3 w - - 0 1",),
+        legal_actions=("d4d5", "b1c3"),
+        ruleset=ruleset,
+        seconds_left=seconds,
+        events=(Event(False, capture_square=chess.D5),),
+    )
+    engine = FakeEngine({"b1c3": 0})
+    assert ranked_actions(belief, engine_factory=lambda _: engine) == ("b1c3", "d4d5")
+    assert engine.closed == (seconds >= 3)
+    assert fallback_ranked_actions(belief) == ("b1c3", "d4d5")
+
+
+def test_double_push_cannot_cross_a_capture_square_after_a_refusal():
+    from stockfish_bot.evidence import Event
+    from stockfish_bot.policy import _feasible_first
+
+    board = chess.Board("4k3/1pp5/8/8/8/8/8/8 b - - 0 1")
+    actions = ("b7b5", "b7b6", "c7b6", "e8d8")
+    events = (Event(False, capture_square=chess.B6), Event(True, "c7d6", move_done=False))
+    belief = BeliefState(chess.BLACK, board.fen(), actions, events=events)
+    assert _feasible_first(belief, board, actions) == ("c7b6", "e8d8", "b7b5", "b7b6")
+
+
+def test_blocked_double_push_cannot_interpose_on_the_checking_rank():
+    from stockfish_bot.evidence import Event
+    from stockfish_bot.policy import _feasible_first
+
+    board = chess.Board("8/8/8/8/K7/8/3P4/8 w - - 0 1")
+    actions = ("d2d4", "a4a5", "d2d3")
+    capture = Event(False, checks=("CHECK_RANK",), capture_square=chess.D4)
+    belief = BeliefState(chess.WHITE, board.fen(), actions, events=(capture,))
+    assert _feasible_first(belief, board, actions) == ("a4a5", "d2d4", "d2d3")
+
+
+def test_all_straight_promotions_are_blocked_but_a_diagonal_capture_stays_available():
+    from stockfish_bot.evidence import Event
+    from stockfish_bot.policy import _feasible_first
+
+    board = chess.Board("4k3/8/8/8/8/8/pp6/8 b - - 0 1")
+    pushes = ("a2a1q", "a2a1r", "a2a1b", "a2a1n")
+    actions = pushes + ("b2a1q", "e8d8")
+    belief = BeliefState(chess.BLACK, board.fen(), actions, events=(Event(False, capture_square=chess.A1),))
+    assert _feasible_first(belief, board, actions) == ("b2a1q", "e8d8") + pushes
+
+
+def test_only_the_latest_opponent_move_can_block_a_push():
+    from stockfish_bot.evidence import Event
+    from stockfish_bot.policy import _feasible_first
+
+    board = chess.Board("8/8/8/8/8/8/3P4/4K3 w - - 0 1")
+    actions = ("d2d4", "d2d3", "e1f1")
+    captured = Event(False, capture_square=chess.D4)
+    belief = BeliefState(chess.WHITE, board.fen(), actions, events=(captured,))
+    assert _feasible_first(belief, board, actions) == ("d2d3", "e1f1", "d2d4")
+    quiet = (captured, Event(True, "f1e1"), Event(False))
+    belief = BeliefState(chess.WHITE, board.fen(), actions, events=quiet)
+    assert _feasible_first(belief, board, actions) == actions

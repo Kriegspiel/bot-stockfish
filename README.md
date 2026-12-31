@@ -90,8 +90,10 @@ any of the three rulesets can still finish.
 
    If the samples run out, return to the public fallback order and defer
    moves that risk heavy material losses. In either order, prioritize
-   possible check evasions. Outside check, defer longer moves along
-   refused slider routes. All attempts come from the API list.
+   possible check evasions. After an enemy capture, defer straight pawn
+   pushes onto or through the announced square. Pawns can recapture
+   diagonally, including with promotion. Outside check, defer longer moves
+   along refused slider routes. All attempts come from the API list.
 4. With a rook or queen against a lone king, track possible king squares and
    compare the worst referee replies. Avoid capture of the mating piece and
    stalemate. The approach draws on [progress through uncertainty](https://www.cs.unibo.it/cianca/wwwpages/chesssite/kriegspiel/progress.pdf)
