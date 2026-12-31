@@ -35,6 +35,28 @@ def rejected_moves(belief: BeliefState) -> tuple[chess.Move, ...]:
     return tuple(failed)
 
 
+def runner_square(belief: BeliefState, end: int | None = None) -> chess.Square | None:
+    """Fastest possible pawn run after an enemy capture near promotion."""
+    quiet = 0
+    for i in range((len(belief.events) if end is None else end) - 1, -1, -1):
+        event = belief.events[i]
+        if not event.move_done:
+            continue
+        if event.capture_square is not None:
+            if event.ours:
+                return None
+            rank = chess.square_rank(event.capture_square)
+            distance = rank if belief.color else 7 - rank
+            if distance in (1, 2) and quiet <= distance:
+                return event.capture_square + (-8 if belief.color else 8) * quiet
+            return None
+        if not event.ours:
+            quiet += 1
+            if quiet > 2:
+                break
+    return None
+
+
 def pawn_tries(board: chess.Board) -> int:
     # Promotions share a route. Count legal en passant but exclude pinned pawns.
     return len({(m.from_square, m.to_square) for m in board.generate_legal_captures(board.pawns)})
@@ -68,7 +90,7 @@ def _matches_capture(board: chess.Board, move: chess.Move, event: Event) -> bool
     return square == event.capture_square and event.captured_kind in (None, kind)
 
 
-def _children(board: chess.Board, event: Event, rng: random.Random, quota: int):
+def _children(board: chess.Board, event: Event, rng: random.Random, quota: int, preferred: chess.Move | None):
     if event.ours:
         move = parse_move(event.uci or "")
         if not move:
@@ -87,6 +109,9 @@ def _children(board: chess.Board, event: Event, rng: random.Random, quota: int):
     else:
         moves = list(board.generate_legal_moves(to_mask=~board.occupied))
     rng.shuffle(moves)
+    if preferred is not None and preferred in moves:
+        moves.remove(preferred)
+        moves.insert(0, preferred)
     for move in moves:
         if not _matches_capture(board, move, event):
             continue
@@ -120,13 +145,32 @@ def _key(board: chess.Board) -> tuple:
 
 
 def _advance(
-    boards: list[chess.Board], event: Event, color: chess.Color, rng: random.Random, limit: int = POOL_SIZE
+    boards: list[chess.Board],
+    event: Event,
+    color: chess.Color,
+    rng: random.Random,
+    limit: int = POOL_SIZE,
+    *,
+    runner: chess.Square | None = None,
 ) -> list[chess.Board]:
     rng.shuffle(boards)
     quota = max(2, (limit + len(boards) - 1) // len(boards))
     # A breadth-first pass keeps several parents represented even on quiet
     # turns when almost every continuation matches the observation.
-    streams = [_children(b, event, rng, quota) for b in boards if (b.turn == color) == event.ours]
+    streams = []
+    favor_push = True
+    for board in boards:
+        if (board.turn == color) != event.ours:
+            continue
+        preferred = None
+        if runner is not None and board.pieces_mask(chess.PAWN, not color) & chess.BB_SQUARES[runner]:
+            # Preserve both a quick promotion and unrelated quiet replies.
+            if favor_push:
+                target = runner + (-8 if color else 8)
+                promotion = chess.QUEEN if chess.BB_BACKRANKS & chess.BB_SQUARES[target] else None
+                preferred = chess.Move(runner, target, promotion)
+            favor_push = not favor_push
+        streams.append(_children(board, event, rng, quota, preferred))
     unique = {}
     while streams and len(unique) < limit:
         active = []
@@ -178,11 +222,12 @@ def track_positions(belief: BeliefState, snapshot: Mapping[str, Any] | None) -> 
     if not boards and sum(e.move_done for e in belief.events) <= 6:
         boards = [chess.Board()]
     prior = boards
-    for event in belief.events[cursor:]:
+    for index, event in enumerate(belief.events[cursor:], cursor):
         if not boards:
             break
         prior = boards
-        boards = _advance(boards, event, belief.color, rng)
+        runner = runner_square(belief, index) if not event.ours and event.capture_square is None else None
+        boards = _advance(boards, event, belief.color, rng, runner=runner)
 
     # Early contradictions often have very few explanations. Replay a
     # wider opening tree once before relaxing any historical constraints.

@@ -241,3 +241,88 @@ def test_refuted_pool_defers_material_danger_but_preserves_the_public_fallback()
     rows = [{"e2e4": (0, 0), "d1g4": (-500, -5), "d2d4": (0, -50)}]
     order = _attempt_plan(["d1g4", "a2b3", "d2d4", "e2e4"], rows, {}, retry=65)
     assert order == ("e2e4", "a2b3", "d2d4", "d1g4")
+
+
+def test_blind_probe_values_support_after_an_earlier_refusal():
+    from stockfish_bot.policy import _attempt_plan
+
+    # A pawn grab in only one of eight worlds cannot justify seven
+    # refusals. If a different probe rules out the other seven, it can.
+    rows = [{"g1f3": (0, 0), "d4c5": (250, 0)}] * 7 + [{"g1f3": (0, 0), "e4f5": (350, 0)}]
+    assert _attempt_plan(("g1f3", "e4f5"), rows, {}, 65, probes={"e4f5"})[0] == "g1f3"
+    assert _attempt_plan(("g1f3", "e4f5", "d4c5"), rows, {}, 65, probes={"e4f5", "d4c5"}) == ("d4c5", "e4f5", "g1f3")
+    assert _attempt_plan(("g1f3", "e4f5"), rows, {}, 65)[0] == "e4f5"
+
+
+def test_promotion_bonus_cannot_override_a_rank_check():
+    from stockfish_bot.evidence import Event
+
+    belief = BeliefState(
+        color=chess.WHITE,
+        visible_fen="8/5P2/8/8/Q7/8/3K4/8 w - - 0 1",
+        positions=("7k/5P2/8/8/Q7/8/3K2r1/8 w - - 0 1",),
+        legal_actions=("f7f8q", "a4a5", "d2c3"),
+        ruleset="berkeley",
+        events=(Event(False, checks=("CHECK_RANK",)),),
+    )
+    assert ranked_actions(belief, engine_factory=lambda _: FakeEngine({}))[0] == "d2c3"
+
+
+def test_slider_refusal_rules_out_longer_routes_except_for_check_evasions():
+    from dataclasses import replace
+
+    from stockfish_bot.evidence import Event
+    from stockfish_bot.policy import _feasible_first
+
+    order = ("a3b3", "a3d3", "d1e1", "a3a4")
+    board = chess.Board("8/8/8/8/8/R7/8/3K4 w - - 0 1")
+    belief = BeliefState(chess.WHITE, board.fen(), order)
+    assert _feasible_first(belief, board, order) == ("a3b3", "d1e1", "a3a4", "a3d3")
+    retry = Event(True, "a3b3", move_done=False)
+    restored = replace(belief, events=(retry,), legal_actions=order[1:])
+    assert _feasible_first(restored, board, order[1:]) == ("d1e1", "a3a4", "a3d3")
+    checked = replace(restored, events=(Event(False, checks=("CHECK_FILE",)), retry))
+    assert _feasible_first(checked, board, order[1:]) == order[1:]
+
+
+def test_diagonal_check_by_a_pawn_can_be_answered_en_passant():
+    from stockfish_bot.evidence import Event
+    from stockfish_bot.policy import _feasible_first
+
+    board = chess.Board("8/8/8/4P3/4K3/8/8/8 w - - 0 1")
+    order = ("e5e6", "e5d6", "e4f4")
+    belief = BeliefState(chess.WHITE, board.fen(), order, events=(Event(False, checks=("CHECK_LONG_DIAGONAL",)),))
+    assert _feasible_first(belief, board, order) == ("e5d6", "e4f4", "e5e6")
+
+
+def test_rare_quiet_promotion_reaches_stockfish_within_short_clock_budget():
+    from stockfish_bot.evidence import Event
+
+    promoted = "5Q1r/1k6/8/8/8/8/8/K7 b - - 0 1"
+    quiet = "7r/1k6/5P2/8/8/8/8/K7 b - - 0 1"
+    belief = BeliefState(
+        color=chess.BLACK,
+        visible_fen="7r/1k6/8/8/8/8/8/8 b - - 0 1",
+        positions=(quiet,) * 63 + (promoted,),
+        legal_actions=("h8f8", "h8h4"),
+        ruleset="berkeley",
+        seconds_left=5,
+        events=(
+            Event(False, capture_square=chess.F6),
+            Event(True, "h8h7"),
+            Event(False),
+            Event(True, "h7h8"),
+            Event(False),
+        ),
+    )
+    calls = []
+
+    class RecordingEngine(FakeEngine):
+        def analyse(self, board, limit, *, root_moves, multipv):
+            calls.append((board.fen(), limit.time))
+            return super().analyse(board, limit, root_moves=root_moves, multipv=multipv)
+
+    config = StockfishConfig(sample_count=4, time_limit_seconds=1, random_seed=13)
+    engine = RecordingEngine({})
+    assert ranked_actions(belief, config=config, engine_factory=lambda _: engine) == ("h8f8", "h8h4")
+    assert calls == [(promoted, 0.125), (quiet, 0.125)]

@@ -19,6 +19,7 @@ from stockfish_bot.positions import (
     _matches_calls,
     _matches_capture,
     pawn_tries,
+    runner_square,
     track_positions,
 )
 
@@ -233,3 +234,44 @@ def test_contradicted_opening_replays_before_synthesizing_a_replacement():
     for uci in ("g1f3", "d7d5", "e2e3", "e7e5", "f3e5", "d5d4", "d1f3"):
         actual.push_uci(uci)
     assert actual.board_fen() in {chess.Board(fen).board_fen() for fen in boards}
+
+
+@pytest.mark.parametrize("us", [chess.WHITE, chess.BLACK])
+def test_fast_pawn_run_preserves_quiet_alternatives_and_expires(us):
+    def square(s):
+        return chess.square_mirror(s) if us else s
+
+    before = chess.Board("7r/1k6/5P2/8/8/8/8/K7 w - - 0 1")
+    if us:
+        before = before.mirror()
+    events = (
+        Event(False, capture_square=square(chess.F6)),
+        Event(True, "h1h2" if us else "h8h7", move_done=False),
+        Event(True, "g1h1" if us else "g8h8"),
+        Event(False),
+        Event(True, "h1g1" if us else "h8g8"),
+        Event(False),
+    )
+    belief = replace(opening(), color=us, events=events)
+    assert runner_square(belief, 3) == square(chess.F6)
+    assert runner_square(belief, 5) == square(chess.F7)
+    assert runner_square(belief) == square(chess.F8)
+    assert runner_square(replace(belief, events=events + (Event(True), Event(False)))) is None
+    assert runner_square(replace(belief, events=events[:4] + (Event(True, capture_square=square(chess.F7)),))) is None
+
+    rng = random.Random(17)
+    after = _advance([before], events[3], us, rng, limit=2, runner=runner_square(belief, 3))
+    assert len(after) == 2
+    assert after[0].piece_type_at(square(chess.F7)) == chess.PAWN
+    assert after[1].piece_type_at(square(chess.F6)) == chess.PAWN
+    next_turn = _advance(after, events[4], us, rng)
+    final = _advance(next_turn, events[5], us, rng, limit=2, runner=runner_square(belief, 5))
+    assert any(b.piece_type_at(square(chess.F8)) == chess.QUEEN for b in final)
+    assert all(b.is_valid() and not b.is_check() for b in final)
+
+
+def test_promotion_incompatible_with_silence_cannot_enter_the_pool():
+    board = chess.Board("1k5r/5P2/8/8/8/8/8/K7 w - - 0 1")
+    after = _advance([board], Event(False), chess.BLACK, random.Random(9), runner=chess.F7)
+    assert after
+    assert all(b.piece_type_at(chess.F8) not in (chess.QUEEN, chess.ROOK) for b in after)

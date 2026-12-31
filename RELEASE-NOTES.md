@@ -1,5 +1,19 @@
 # Release Notes
 
+## 1.3.0 — Quiet promotions and referee retries
+
+- After an enemy capture one or two ranks from promotion, follow both the
+  possible pawn advance and other replies. Reserve one existing Stockfish
+  sample for the fastest surviving advance. Consider blocking the pawn or
+  taking a newly promoted piece even when the referee announced no check.
+- Account for how often a blind Berkeley pawn capture succeeds across
+  the remaining positions. Preserve attempts at a known recapture.
+- Keep possible check evasions ahead of unrelated attempts in the engine
+  plan and the fallback. Outside check, defer longer slider moves along
+  a route the referee has already refused.
+- Engine budgets, dependencies, settings and checkpoint formats are unchanged.
+  Use a fresh tuning state when evaluating this release.
+
 ## 1.2.1 — Lobby description
 
 Show all three rulesets when an older installation still supplies the

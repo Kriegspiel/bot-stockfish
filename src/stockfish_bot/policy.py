@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import random
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -20,7 +20,12 @@ from stockfish_bot.belief import (
 )
 from stockfish_bot.endgame import king_mobility_scores, rank_lone_king
 from stockfish_bot.evidence import check_direction
-from stockfish_bot.positions import latest_move, rejected_moves, track_positions
+from stockfish_bot.positions import (
+    latest_move,
+    rejected_moves,
+    runner_square,
+    track_positions,
+)
 
 logger = logging.getLogger(__name__)
 EngineFactory = Callable[[str], chess.engine.SimpleEngine]
@@ -145,7 +150,8 @@ def ranked_actions_with_engine(
         seconds = min(seconds or 1, belief.seconds_left * 0.05 / samples)
     if belief.positions is None:
         belief = replace(belief, positions=track_positions(belief, None))
-    boards = sample_hypothesis_boards(belief, count=max(16, samples), rng=random.Random(seed))
+    runner = runner_square(belief)
+    boards = sample_hypothesis_boards(belief, count=max(16, samples), rng=random.Random(seed), runner=runner)
     if not boards:
         return fallback
 
@@ -174,16 +180,56 @@ def ranked_actions_with_engine(
                 multipv=config.multipv,
                 missing_multipv_margin=config.missing_multipv_margin,
             )
-        outcomes.append({
-            moves[m]: (_tactics(board, m, config.weights, threatened[i], cautious), scores.get(m)) for m in legal
-        })
+        outcomes.append(
+            {moves[m]: (_tactics(board, m, config.weights, threatened[i], cautious), scores.get(m)) for m in legal}
+        )
     if not outcomes:
         return fallback
     bonuses = _route_bonuses(belief, visible, moves, config.weights)
+    if runner is not None and _has_runner(boards[0], runner):
+        _cover_runner(boards[0], runner, moves, bonuses, config.weights)
     if belief.seconds_left is None or belief.seconds_left >= 10:
         for uci, penalty in _mate_threats(belief.positions, moves).items():
             bonuses[uci] -= penalty
-    return _attempt_plan(fallback, outcomes, bonuses, config.weights.retry)
+    last = latest_move(belief)
+    probes = {
+        uci
+        for move, uci in moves.items()
+        if belief.ruleset == "berkeley"
+        and visible.piece_type_at(move.from_square) == chess.PAWN
+        and move.from_square % 8 != move.to_square % 8
+        and not (last and not last.ours and last.capture_square == move.to_square)
+    }
+    plan = _attempt_plan(fallback, outcomes, bonuses, config.weights.retry, probes=probes)
+    return _feasible_first(belief, visible, plan)
+
+
+def _has_runner(board: chess.Board, square: chess.Square) -> bool:
+    pieces = board.queens | board.rooks if chess.BB_SQUARES[square] & chess.BB_BACKRANKS else board.pawns
+    return bool(pieces & board.occupied_co[not board.turn] & chess.BB_SQUARES[square])
+
+
+def _cover_runner(
+    board: chess.Board,
+    square: chess.Square,
+    moves: Mapping[chess.Move, str],
+    bonuses: dict[str, float],
+    weights: Weights,
+) -> None:
+    """A quiet promotion is invisible. Intercept it or try the predicted recapture."""
+    us = board.turn
+    promoted = bool(chess.BB_BACKRANKS & chess.BB_SQUARES[square])
+    for move in board.generate_legal_moves():
+        if move not in moves:
+            continue
+        if move.to_square == square:
+            bonuses[moves[move]] += weights.recapture
+        elif not promoted:
+            target = square + (-8 if us else 8)
+            board.push(move)
+            if move.to_square == target or (board.is_attacked_by(us, square) and board.is_attacked_by(us, target)):
+                bonuses[moves[move]] += weights.recapture
+            board.pop()
 
 
 def _mate_threats(positions: Sequence[str], moves: Mapping[chess.Move, str]) -> dict[str, float]:
@@ -236,9 +282,18 @@ def sample_hypothesis_boards(
     *,
     count: int,
     rng: random.Random,
+    runner: chess.Square | None = None,
 ) -> tuple[chess.Board, ...]:
     fens = belief.positions if belief.positions is not None else track_positions(belief, None)
-    return tuple(chess.Board(fen) for fen in rng.sample(fens, max(0, min(count, len(fens)))))
+    if runner is None:
+        return tuple(chess.Board(fen) for fen in rng.sample(fens, max(0, min(count, len(fens)))))
+    # Reserve one existing UCI slot for the fastest plausible advance.
+    boards = [chess.Board(fen) for fen in rng.sample(fens, len(fens))]
+    for i, board in enumerate(boards):
+        if _has_runner(board, runner):
+            boards[0], boards[i] = board, boards[0]
+            break
+    return tuple(boards[: max(0, count)])
 
 
 def _sample_scores(
@@ -437,6 +492,8 @@ def _attempt_plan(
     outcomes: list[dict[str, tuple[float, float | None]]],
     bonuses: Mapping[str, float],
     retry: float,
+    *,
+    probes: Collection[str] = (),
 ) -> tuple[str, ...]:
     """After a private rejection only boards on which that move failed remain."""
     remaining = list(fallback)
@@ -453,6 +510,10 @@ def _attempt_plan(
         analysed = [s for _, s in accepted if s is not None]
         engine = sum(analysed) / len(analysed) if analysed else -80
         retry_cost = retry * (1 - len(accepted) / len(outcomes))
+        if uci in probes:
+            # Berkeley offers every blind diagonal. Charge the expected
+            # refusals per success, not just the risk of one rejection.
+            retry_cost *= len(outcomes) / len(accepted)
         return bonus + tactical + engine - retry_cost
 
     # Once every sample has failed, prefer the public fallback over
@@ -487,22 +548,58 @@ def fallback_ranked_actions(belief: BeliefState) -> tuple[str, ...]:
     last = latest_move(belief)
     capture = last.capture_square if last and not last.ours else None
     scores = [(uci, _fallback_score(belief, board=board, uci=uci, latest_capture=capture)) for uci in actions]
-    if board and last and not last.ours and last.checks:
-        king = board.king(belief.color)
-        if king is not None:
+    order = _distinct_routes([uci for uci, _ in sorted(scores, key=lambda item: (-item[1], item[0]))])
+    return _feasible_first(belief, board, order) if board else order
 
-            def feasible(uci: str) -> bool:
-                move = parse_move(uci)
-                if not move:
-                    return False
-                if move.from_square == king:
-                    return True
-                if len(last.checks) > 1:
-                    return False
-                return check_direction(move.to_square, king) in last.checks
 
-            scores = [(uci, score if feasible(uci) else score - 2000) for uci, score in scores]
-    return _distinct_routes([uci for uci, _ in sorted(scores, key=lambda item: (-item[1], item[0]))])
+def _feasible_first(belief: BeliefState, board: chess.Board, order: Sequence[str]) -> tuple[str, ...]:
+    """Keep impossible retries behind every possible reply, even after sample depletion."""
+    last = latest_move(belief)
+    checks = last.checks if last and not last.ours else ()
+    king = board.king(belief.color)
+    if checks and king is not None:
+
+        def evasion(uci: str) -> bool:
+            move = parse_move(uci)
+            if not move:
+                return False
+            if move.from_square == king:
+                return not board.is_castling(move)
+            if len(checks) > 1 or checks == ("CHECK_DOUBLE",):
+                return False
+            if (
+                check_direction(move.to_square, king) in checks
+                and not chess.between(move.to_square, king) & board.occupied
+            ):
+                return True
+            # En passant can take a checking pawn off the destination.
+            victim = move.to_square + (-8 if belief.color else 8)
+            return (
+                board.piece_type_at(move.from_square) == chess.PAWN
+                and chess.square_rank(move.to_square) == (5 if belief.color else 2)
+                and move.from_square % 8 != move.to_square % 8
+                and chess.BB_PAWN_ATTACKS[not belief.color][victim] & chess.BB_SQUARES[king] != 0
+                and check_direction(victim, king) in checks
+            )
+
+        return tuple(sorted(order, key=evasion, reverse=True))
+
+    # Outside check, a longer slider move along a rejected route cannot
+    # succeed. In check only the farther destination might interpose.
+    refused = {}
+    for move in rejected_moves(belief):
+        refused[move.from_square] = refused.get(move.from_square, 0) | chess.BB_SQUARES[move.to_square]
+    possible, deferred = [], []
+    for uci in order:
+        move = parse_move(uci)
+        if move and board.piece_type_at(move.from_square) in (chess.BISHOP, chess.ROOK, chess.QUEEN):
+            targets = refused.get(move.from_square, 0)
+            if targets & chess.between(move.from_square, move.to_square):
+                deferred.append(uci)
+                continue
+            refused[move.from_square] = targets | chess.BB_SQUARES[move.to_square]
+        possible.append(uci)
+    return tuple(possible + deferred)
 
 
 def _pv_move(info: Mapping[str, Any]) -> chess.Move | None:
