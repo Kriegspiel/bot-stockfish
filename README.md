@@ -65,6 +65,9 @@ any of the three rulesets can still finish.
    Stockfish samples to consider a blockade or a capture on the predicted
    promotion square.
 
+   When in check, account for the cost of interposing a queen or rook
+   on a line the checker already attacks. In the fallback, prefer a
+   king escape to an unconfirmed major-piece block.
    Plan retries using the boards where earlier attempts failed. Charge
    blind Berkeley pawn captures for the expected refusals per success.
    If the samples run out, return to the public fallback order and defer
@@ -77,8 +80,17 @@ any of the three rulesets can still finish.
    and [belief-state search in Kriegspiel](https://aima.cs.berkeley.edu/~russell/papers/ijcai05-krieg.pdf).
    It is a bounded search with no guarantee of mate.
 
-Stockfish analyzes at most four boards by default. When the API supplies a
-clock, the smaller of the player's time and the opening deadline limits search.
+Stockfish analyzes at most four boards by default. On a board with more
+legal attempts than the configured MultiPV count, it can reserve 30% of
+the board's budget for a second search. If the first planned attempt that
+would succeed there has no reported score, Stockfish compares it directly
+with that board's best move. A larger measured loss can change the plan
+once. This requires MultiPV of at least two and a per-board budget of at
+least 20 ms or a fixed-depth search. Below ten seconds on the clock,
+Stockfish uses one pass.
+
+When the API supplies a clock, the smaller of the player's time and the
+opening deadline limits search.
 The combined requested Stockfish time is capped at 5% of the clock. Below ten
 seconds the bot analyzes at most two boards and skips the retry pause. Below
 three seconds it bypasses engine startup. Network and process overhead are

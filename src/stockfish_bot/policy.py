@@ -151,6 +151,7 @@ def ranked_actions_with_engine(
     if belief.positions is None:
         belief = replace(belief, positions=track_positions(belief, None))
     runner = runner_square(belief)
+    ample_time = belief.seconds_left is None or belief.seconds_left >= 10
     boards = sample_hypothesis_boards(belief, count=max(16, samples), rng=random.Random(seed), runner=runner)
     if not boards:
         return fallback
@@ -158,6 +159,7 @@ def ranked_actions_with_engine(
     moves = {m: uci for uci in fallback if (m := parse_move(uci))}
     limit = chess.engine.Limit(depth=config.depth, time=seconds if seconds > 0 else None)
     outcomes = []
+    reviews = []
     threatened = [_attacked_queens(board) for board in boards]
     if sum(map(bool, threatened)) * 3 < len(boards):
         threatened = [0] * len(boards)
@@ -172,14 +174,20 @@ def ranked_actions_with_engine(
             continue
         scores = {}
         if i < samples:
-            scores = _sample_scores(
+            # Reserve time for a direct comparison only on boards where
+            # MultiPV cannot report every legal root.
+            review = ample_time and 2 <= config.multipv < len(legal) and (not seconds or seconds >= 0.02)
+            first = replace(limit, time=seconds * 0.7) if review and seconds else limit
+            lines = _sample_scores(
                 board=board,
                 root_moves=legal,
                 engine=engine,
-                limit=limit,
+                limit=first,
                 multipv=config.multipv,
-                missing_multipv_margin=config.missing_multipv_margin,
             )
+            scores = _relative_scores(lines, legal, config.missing_multipv_margin)
+            if review and lines:
+                reviews.append((len(outcomes), board, lines))
         outcomes.append(
             {moves[m]: (_tactics(board, m, config.weights, threatened[i], cautious), scores.get(m)) for m in legal}
         )
@@ -188,7 +196,7 @@ def ranked_actions_with_engine(
     bonuses = _route_bonuses(belief, visible, moves, config.weights)
     if runner is not None and _has_runner(boards[0], runner):
         _cover_runner(boards[0], runner, moves, bonuses, config.weights)
-    if belief.seconds_left is None or belief.seconds_left >= 10:
+    if ample_time:
         for uci, penalty in _mate_threats(belief.positions, moves).items():
             bonuses[uci] -= penalty
     last = latest_move(belief)
@@ -201,6 +209,10 @@ def ranked_actions_with_engine(
         and not (last and not last.ours and last.capture_square == move.to_square)
     }
     plan = _attempt_plan(fallback, outcomes, bonuses, config.weights.retry, probes=probes)
+    if reviews:
+        second = replace(limit, time=seconds * 0.3) if seconds else limit
+        if _review_plan(engine, second, reviews, plan, outcomes):
+            plan = _attempt_plan(fallback, outcomes, bonuses, config.weights.retry, probes=probes)
     return _feasible_first(belief, visible, plan)
 
 
@@ -303,9 +315,8 @@ def _sample_scores(
     engine: Any,
     limit: chess.engine.Limit,
     multipv: int,
-    missing_multipv_margin: float,
 ) -> dict[chess.Move, float]:
-    """Compare actions within one world. A won world must not swamp a lost one."""
+    """Keep only the roots Stockfish actually reported for this position."""
     result = engine.analyse(
         board,
         limit,
@@ -318,11 +329,47 @@ def _sample_scores(
         score = _engine_score(info, color=board.turn)
         if move in root_moves and score is not None:
             scores[move] = score
+    return scores
+
+
+def _relative_scores(
+    scores: Mapping[chess.Move, float], root_moves: Sequence[chess.Move], missing_multipv_margin: float
+) -> dict[chess.Move, float]:
+    """Compare actions within one world. A won world must not swamp a lost one."""
     if not scores:
         return {}
     best = max(scores.values())
     floor = min(scores.values()) - missing_multipv_margin
     return {move: max(-450.0, scores.get(move, floor) - best) for move in root_moves}
+
+
+def _review_plan(
+    engine: Any,
+    limit: chess.engine.Limit,
+    reviews: Sequence[tuple[int, chess.Board, dict[chess.Move, float]]],
+    plan: Sequence[str],
+    outcomes: list[dict[str, tuple[float, float | None]]],
+) -> bool:
+    """Compare an unscored planned move with that board's best line."""
+    changed = False
+    for index, board, lines in reviews:
+        row = outcomes[index]
+        # Earlier refusals can make a later attempt the first legal one.
+        uci = next(action for action in plan if action in row)
+        move = chess.Move.from_uci(uci)
+        if move in lines:
+            continue
+        anchor = max(lines, key=lines.get)
+        pair = _sample_scores(board=board, root_moves=[anchor, move], engine=engine, limit=limit, multipv=2)
+        if move in pair and anchor in pair:
+            # Never compare raw scores from different searches. An incomplete
+            # second pass leaves the first estimate in place.
+            measured = max(-450.0, pair[move] - pair[anchor])
+            tactical, estimate = row[uci]
+            if estimate is not None and measured < estimate:
+                row[uci] = (tactical, measured)
+                changed = True
+    return changed
 
 
 def _attacked_queens(board: chess.Board) -> int:
@@ -366,7 +413,7 @@ def _tactics(
     score = weights.capture * reward - weights.exposure * risk
     if danger and moved != chess.KING:
         bargain = danger & (board.kings | board.pawns)
-        contact = bool(captured or bargain)
+        contact = bool(captured or bargain or (moved in (chess.ROOK, chess.QUEEN) and board.is_check()))
         value = PIECE_VALUES[moved]
         if not protected and board.occupied_co[color].bit_count() == 2:
             # Losing the last source of mating material can only draw or lose.
@@ -374,13 +421,22 @@ def _tactics(
         if protected:
             value = max(0, value - (100 if bargain else 320))
         score -= value * weights.exposure * (1 if contact else 0.425)
-    # Compare a risky queen exchange with the cost of leaving her
-    # en prise. A block, countercheck or capture can also save her.
+    # A pin, countercheck or capture can save a stationary queen.
     stationary = threatened & ~chess.BB_SQUARES[source]
     if stationary:
+        # A checking slider already controls the blocking square.
+        # An unrelated attack guessed after a king flight is less direct.
+        flight = moved == chess.KING and board.is_check()
         board.push(move)
-        if any(board.generate_legal_captures(to_mask=stationary)):
-            score -= weights.exposure * PIECE_VALUES[chess.QUEEN]
+        loss = max(
+            (
+                PIECE_VALUES[board.piece_type_at(reply.to_square)]
+                * (0.425 if flight and board.piece_type_at(reply.from_square) != chess.PAWN else 1)
+                for reply in board.generate_legal_captures(to_mask=stationary)
+            ),
+            default=0,
+        )
+        score -= weights.exposure * loss
         board.pop()
     if board.occupied_co[not color].bit_count() <= 3:
         board.push(move)
@@ -547,7 +603,10 @@ def fallback_ranked_actions(belief: BeliefState) -> tuple[str, ...]:
     board = visible_board(belief.visible_fen)
     last = latest_move(belief)
     capture = last.capture_square if last and not last.ours else None
-    scores = [(uci, _fallback_score(belief, board=board, uci=uci, latest_capture=capture)) for uci in actions]
+    checked = bool(last and not last.ours and last.checks)
+    scores = [
+        (uci, _fallback_score(belief, board=board, uci=uci, latest_capture=capture, checked=checked)) for uci in actions
+    ]
     order = _distinct_routes([uci for uci, _ in sorted(scores, key=lambda item: (-item[1], item[0]))])
     return _feasible_first(belief, board, order) if board else order
 
@@ -624,6 +683,7 @@ def _fallback_score(
     board: chess.Board | None,
     uci: str,
     latest_capture: chess.Square | None,
+    checked: bool,
 ) -> float:
     move = parse_move(uci)
     if move is None:
@@ -645,6 +705,9 @@ def _fallback_score(
                 score += 90.0
         if latest_capture is not None and move.to_square == latest_capture:
             score += 260.0
+        elif checked and piece.piece_type in (chess.QUEEN, chess.ROOK):
+            # Try a king escape before risking a major on a checking line.
+            score -= 100
     score += _centrality(move.to_square) * 4.0
     score += _move_distance(uci) * 2.0
     return score

@@ -1,5 +1,18 @@
 # Release Notes
 
+## 1.4.0 — Stockfish review of planned attempts
+
+- When Stockfish omits a planned move from its best lines, compare that move
+  directly with the preferred move on the same hypothesis. Include retries
+  that would be the first accepted attempt there. Replan once if the comparison
+  reveals a larger loss. Split the existing search budget and skip the extra
+  pass below ten seconds on the clock.
+- Account for the risk of blocking a checking line with a rook or queen.
+  The fallback favors king flights over speculative major-piece blocks and
+  still recognizes an announced recapture.
+- Sampling, retry costs, dependencies, settings and checkpoint formats are
+  unchanged. Start a fresh state file for offline tuning of this version.
+
 ## 1.3.0 — Quiet promotions and referee retries
 
 - After an enemy capture one or two ranks from promotion, follow both the

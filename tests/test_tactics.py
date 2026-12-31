@@ -132,6 +132,26 @@ def test_countercheck_that_prevents_the_capture_saves_a_stationary_queen():
     assert _tactics(b, move, WEIGHTS, _attacked_queens(b)) == _tactics(b, move, WEIGHTS)
 
 
+@pytest.mark.parametrize("attacker,factor", [("b", 0.425), ("p", 1.0)])
+def test_king_flight_keeps_full_weight_on_a_pawn_attack(attacker, factor):
+    board = chess.Board(f"3r3k/7p/8/8/1{attacker}6/Q7/8/3K4 w - - 0 1")
+    before = board.fen()
+    flight = chess.Move.from_uci("d1c1")
+    threats = _attacked_queens(board)
+    assert board.is_valid() and board.is_check() and board.is_legal(flight)
+    assert threats == chess.BB_A3
+    assert _tactics(board, flight, WEIGHTS, threats) == pytest.approx(-900 * factor * WEIGHTS.exposure)
+    assert board.fen() == before
+
+
+def test_interposing_a_major_on_the_checking_line_costs_more_than_a_quiet_attack():
+    block = chess.Move.from_uci("a2d2")
+    checked = chess.Board("3rk3/pp6/8/8/8/8/Q7/3K4 w - - 0 1")
+    quiet = chess.Board("3rk3/pp6/8/8/8/8/Q7/4K3 w - - 0 1")
+    assert checked.is_check() and checked.is_legal(block) and quiet.is_legal(block)
+    assert _tactics(checked, block, WEIGHTS) < _tactics(quiet, block, WEIGHTS) < 0
+
+
 @pytest.mark.parametrize(
     "count, attacked, expected",
     [(7, 0, "d3d2"), (8, 0, "d3d4"), (9, 2, "d3d4"), (9, 3, "d3d2")],
