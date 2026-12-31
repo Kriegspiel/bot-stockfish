@@ -1,5 +1,19 @@
 # Release Notes
 
+## 1.10.0 — Check Stockfish mates against the full position pool
+
+- Credit a mate in one found by the initial Stockfish search even when
+  more than three enemy pieces remain. A king cannot take a protected
+  queen, even if the material estimate counts the king as an attacker.
+- Require the move to be legal everywhere, with no stalemates, mate
+  on a strict majority of boards and at least two distinct mating
+  positions. When a pawn capture is announced, require mate on every
+  board. Keep the original score on each nonmating board.
+- Reuse the existing engine results and skip this check below ten
+  seconds. The fallback, small-ending search, clock limits, dependencies
+  and checkpoint format are unchanged. Use fresh tuning state for this
+  version.
+
 ## 1.9.0 — Review speculative captures of rooks and queens
 
 - If the only scored board that permits a planned rook or queen move
