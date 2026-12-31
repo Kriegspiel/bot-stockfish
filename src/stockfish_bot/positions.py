@@ -35,6 +35,21 @@ def rejected_moves(belief: BeliefState) -> tuple[chess.Move, ...]:
     return tuple(failed)
 
 
+def _excluded_pawn_square(belief: BeliefState, end: int | None = None) -> int:
+    """A no-tries call before a capture rules out a pawn as the capturer."""
+    if belief.ruleset == "berkeley":
+        return 0
+    stop = len(belief.events) if end is None else end
+    moves = (belief.events[i] for i in range(stop - 1, -1, -1) if belief.events[i].move_done)
+    capture = next(moves, None)
+    if not capture or capture.ours or capture.capture_square is None:
+        return 0
+    prior = next(moves, None)
+    if prior and prior.ours and (prior.pawn_tries == 0 or prior.has_pawn_capture is False):
+        return chess.BB_SQUARES[capture.capture_square]
+    return 0
+
+
 def runner_square(belief: BeliefState, end: int | None = None) -> chess.Square | None:
     """Fastest possible pawn run after an enemy capture near promotion."""
     quiet = 0
@@ -43,7 +58,7 @@ def runner_square(belief: BeliefState, end: int | None = None) -> chess.Square |
         if not event.move_done:
             continue
         if event.capture_square is not None:
-            if event.ours:
+            if event.ours or _excluded_pawn_square(belief, i + 1):
                 return None
             rank = chess.square_rank(event.capture_square)
             distance = rank if belief.color else 7 - rank
@@ -247,10 +262,12 @@ def track_positions(belief: BeliefState, snapshot: Mapping[str, Any] | None) -> 
 
     last = latest_move(belief)
     failed = rejected_moves(belief)
+    excluded = _excluded_pawn_square(belief)
     boards = [
         b
         for b in boards
         if _visible_matches(b, visible, belief.color, remaining)
+        and not (b.pawns & excluded)
         and b.pieces_mask(chess.PAWN, not belief.color).bit_count() <= pawns
         and (last is None or _matches_calls(b, last))
         and not any(b.is_legal(m) for m in failed)
@@ -313,6 +330,7 @@ def _recover(
         if visible.piece_type_at(move.from_square) == chess.PAWN and move.from_square % 8 != move.to_square % 8:
             pawn_targets |= chess.BB_SQUARES[move.to_square]
     required = []
+    excluded = _excluded_pawn_square(belief)
     if last and last.capture_square is not None:
         required.append(chess.BB_SQUARES[last.capture_square])
     if last and last.pawn_capture_available and not any(target & pawn_targets for target in required):
@@ -338,9 +356,12 @@ def _recover(
                 checkers.append((chess.ROOK, chess.QUEEN))
             elif not ray & chess.BB_PAWN_ATTACKS[us][king]:
                 checkers.append((chess.BISHOP, chess.QUEEN))
-    if len(checkers) >= remaining:
+    # If our pieces guard the capture square, the enemy king cannot be
+    # there either. Leave room for a piece, including a hidden promotion.
+    pieces_needed = max(len(checkers), 1 if excluded & ~safe else 0)
+    if pieces_needed >= remaining:
         return []
-    pawns = min(pawns, remaining - 1 - len(checkers))
+    pawns = min(pawns, remaining - 1 - pieces_needed)
 
     standard = [chess.QUEEN, chess.ROOK, chess.ROOK, chess.BISHOP, chess.BISHOP, chess.KNIGHT, chess.KNIGHT]
     result = {}
@@ -375,7 +396,7 @@ def _recover(
                 options &= safe
                 weights = belief.opponent_king
             elif piece == chess.PAWN:
-                options &= ~chess.BB_BACKRANKS
+                options &= ~(chess.BB_BACKRANKS | excluded)
                 weights = belief.opponent_pawns
             else:
                 weights = belief.opponent_pieces

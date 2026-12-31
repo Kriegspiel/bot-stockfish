@@ -401,3 +401,24 @@ def test_fallback_prefers_a_king_flight_to_an_unconfirmed_major_block():
     assert fallback_ranked_actions(belief)[0] == "d1c1"
     recapture = Event(False, checks=("CHECK_FILE",), capture_square=chess.D4)
     assert fallback_ranked_actions(replace(belief, events=(recapture,)))[0] == "a4d4"
+
+
+@pytest.mark.parametrize("clock,second", [(100, "c7e7"), (5, "d8d7")])
+def test_checking_pawn_defense_survives_a_refuted_king_capture(clock, second):
+    from stockfish_bot.evidence import Event
+
+    # The only sample permits Kxe7. If that attempt fails, Qxe7 still
+    # stops the imminent promotion. On a short clock keep the fast plan.
+    belief = BeliefState(
+        color=chess.BLACK,
+        visible_fen="3k1r2/2q5/8/8/8/8/8/8 b - - 0 1",
+        legal_actions=("d8d7", "d8e7", "c7e7"),
+        positions=("3k1r2/2q1P3/8/8/8/8/8/6K1 b - - 0 1",),
+        ruleset="cincinnati",
+        seconds_left=clock,
+        events=(Event(False, checks=("CHECK_LONG_DIAGONAL",)),),
+    )
+    engine = FakeEngine({"d8e7": -200})
+    order = ranked_actions(belief, config=StockfishConfig(), engine_factory=lambda _: engine)
+    assert order[:2] == ("d8e7", second)
+    assert sorted(order) == sorted(belief.legal_actions)
