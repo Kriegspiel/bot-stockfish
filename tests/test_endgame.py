@@ -215,3 +215,75 @@ def test_rook_shuttle_can_risk_a_pawn_without_risking_mate_material():
     # If the only alternatives expose the rook, keep it and try again.
     forced = replace(belief, legal_actions=("h6a6", "h6h5", "h6g6"))
     assert rank_lone_king(forced)[0] == "h6h5"
+
+
+@pytest.mark.parametrize("ruleset", ["wild16", "cincinnati", "berkeley"])
+@pytest.mark.parametrize("fen", ["8/8/8/8/5K2/5Q2/7k/8 w - - 0 1", "8/8/8/8/8/5k2/6r1/7K b - - 0 1"])
+def test_publicly_located_king_stays_located_until_mate(fen, ruleset):
+    from stockfish_bot.evidence import check_direction
+    from stockfish_bot.policy import StockfishConfig, ranked_actions
+
+    board = chess.Board(fen)
+    events = (Event(False, capture_square=board.king(not board.turn)),)
+    for turn in range(3):
+        own = board.copy(stack=False)
+        enemy = own.king(not own.turn)
+        own.remove_piece_at(enemy)
+        belief = replace(position(own.fen(), events=events), ruleset=ruleset, seconds_left=10)
+        assert _positions(belief, own)[0] == chess.BB_SQUARES[enemy]
+        order = ranked_actions(
+            belief, config=StockfishConfig(), engine_factory=lambda _: pytest.fail("unexpected engine startup")
+        )
+        assert sorted(order) == sorted(belief.legal_actions)
+        board.push_uci(order[0])
+        if turn == 2:
+            assert board.is_checkmate()
+            break
+        checks = tuple(check_direction(s, enemy) for s in board.checkers())
+        (reply,) = board.legal_moves
+        assert not board.is_capture(reply)
+        board.push(reply)
+        # The next decision gets the check direction and a quiet reply, never its destination.
+        events += (Event(True, order[0], checks=checks), Event(False))
+
+
+def test_forced_finish_prefers_shorter_lines_and_preserves_the_board():
+    from stockfish_bot.endgame import _forced_mate
+
+    board = chess.Board("7k/8/5KQ1/8/8/8/8/8 w - - 0 1")
+    original = board.fen()
+    three, two, other_two, one = map(chess.Move.from_uci, ("g6e8", "g6h6", "g6g5", "g6g7"))
+    assert _forced_mate(board, [three], 2) is None
+    assert _forced_mate(board, [three, two, other_two], 3) == (2, two)
+    assert _forced_mate(board, [three, two, one], 3) == (1, one)
+    assert board.fen() == original and not board.move_stack
+
+
+def test_proof_skips_stalemate_and_captures_and_requires_a_unique_reply():
+    from stockfish_bot.endgame import _forced_mate
+
+    board = chess.Board("7k/8/5KQ1/8/8/8/8/8 w - - 0 1")
+    assert _forced_mate(board, map(chess.Move.from_uci, ("g6f7", "g6g8")), 3) is None
+    board = chess.Board("8/8/8/8/5K2/5Q2/7k/8 w - - 0 1")
+    assert _forced_mate(board, [chess.Move.from_uci("f3h5")], 3) is None
+    # Only Qg4 leads to the forced finish, but it isn't offered.
+    belief = position(
+        "8/8/8/8/5K2/5Q2/8/8 w - - 0 1",
+        events=(Event(False, capture_square=chess.H2),),
+        actions=("f4e3", "f3h5", "f3g2"),
+    )
+    assert sorted(rank_lone_king(belief)) == sorted(belief.legal_actions)
+
+
+def test_one_sample_is_insufficient_for_proof_and_short_clock_skips_it(monkeypatch):
+    from stockfish_bot import endgame
+
+    def unexpected(*args):
+        pytest.fail("unexpected forced-mate search")
+
+    monkeypatch.setattr(endgame, "_forced_mate", unexpected)
+    belief = position("8/8/8/8/5K2/5Q2/8/8 w - - 0 1")
+    sample = ("8/8/8/8/5K2/5Q2/7k/8 w - - 0 1",)
+    assert rank_lone_king(replace(belief, positions=sample))
+    known = replace(belief, events=(Event(False, capture_square=chess.H2),), seconds_left=9.99)
+    assert rank_lone_king(known)
