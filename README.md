@@ -48,8 +48,10 @@ any of the three rulesets can still finish.
 2. When no candidate survives an early turn, first replay a wider opening
    tree if the clock allows. Otherwise sample replacements from the latest
    referee evidence, public material and occupancy estimates. Recovered
-   positions may disagree with earlier turns. A finite pool can miss the real
-   position. If no usable position survives, use the public heuristic order.
+   positions may disagree with earlier turns. A Wild 16 or Cincinnati call
+   ruling out pawn captures also rules out a pawn on the opponent's next
+   capture square. A missing call and Berkeley silence leave that option open.
+   A finite pool can miss the real position. If no usable position survives, use the public heuristic order.
 3. Score moves relative to the best Stockfish line on each analyzed board.
    Cap the impact of a single line. Account for recaptures, exposure,
    promotion races and repeated routes. Discount undefended queen captures
@@ -65,8 +67,15 @@ any of the three rulesets can still finish.
    Stockfish samples to consider a blockade or a capture on the predicted
    promotion square.
 
+   When an enemy pawn one move from promotion gives check or follows
+   the recent capture route, test each legal defense against immediate
+   queen promotions on those samples. Account for captures, counterchecks
+   and legal recaptures. Keep a covering defense available if a rejected
+   attempt exhausts the samples. Skip this extra screen below ten seconds.
+
    When in check, account for the cost of interposing a queen or rook
-   on a line the checker already attacks. In the fallback, prefer a
+   on a line the checker already attacks. If the blocker has support,
+   test the legal exchanges on that square. In the fallback, prefer a
    king escape to an unconfirmed major-piece block.
    Plan retries using the boards where earlier attempts failed. Charge
    blind Berkeley pawn captures for the expected refusals per success.

@@ -178,3 +178,40 @@ def test_sparse_or_threatened_pool_changes_queen_capture_risk(
         belief, engine=None, config=StockfishConfig(sample_count=0)
     )
     assert order[0] == expected
+
+
+@pytest.mark.parametrize("mirror", [False, True])
+def test_pawn_check_scores_the_promotion_capture_and_legal_recapture(mirror):
+    from stockfish_bot.policy import _promotion_risks
+
+    board = chess.Board("3k1r2/2q1P3/8/8/8/8/8/6K1 b - - 0 1")
+    moves = actions("d8e7", "c7e7", "d8d7", "d8e8")
+    if mirror:
+        board = board.mirror()
+        moves = actions("d1e2", "c2e2", "d1d2", "d1e1")
+    before = board.fen()
+    assert board.is_valid() and board.is_check()
+    # Either capture stops the pawn. On e8 the king can retake after
+    # exf8=Q, losing a rook for a pawn. On d7 the queen survives as well.
+    assert _promotion_risks([board], None, moves) == dict(zip(moves.values(), [0, 0, 1300, 400]))
+    assert board.fen() == before and not board.move_stack
+
+
+def test_quiet_runner_can_be_covered_or_delayed_by_a_countercheck():
+    from stockfish_bot.policy import _promotion_risks
+
+    board = chess.Board("8/8/8/2k5/8/4R3/1p6/7K w - - 0 1")
+    moves = actions("e3e1", "e3e5", "e3f3")
+    # An unrelated pawn sampled on the same rank gets no special weight.
+    assert _promotion_risks([board], None, moves) == {}
+    assert _promotion_risks([board], chess.B2, moves) == {"e3e1": 0, "e3e5": 0, "e3f3": 800}
+
+
+def test_supported_interposition_checks_whether_the_king_can_retake():
+    block = chess.Move.from_uci("a2d2")
+    board = chess.Board("3q3k/8/8/8/8/8/Q7/3K4 w - - 0 1")
+    assert board.is_check() and board.is_legal(block)
+    assert _tactics(board, block, WEIGHTS) == 0  # Qxd2+ Kxd2 trades queens.
+    board.set_piece_at(chess.F3, chess.Piece(chess.KNIGHT, chess.BLACK))
+    assert board.is_check() and board.is_legal(block)
+    assert _tactics(board, block, WEIGHTS) == -900 * WEIGHTS.exposure

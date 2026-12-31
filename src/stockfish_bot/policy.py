@@ -197,6 +197,14 @@ def ranked_actions_with_engine(
     if runner is not None and _has_runner(boards[0], runner):
         _cover_runner(boards[0], runner, moves, bonuses, config.weights)
     if ample_time:
+        promotion_risks = _promotion_risks(boards, runner, moves)
+        # If a rejected probe exhausts the pool, try alternatives that
+        # covered the promotion before returning to the exposed routes.
+        if promotion_risks:
+            covered = {uci for uci, loss in promotion_risks.items() if not loss}
+            fallback = tuple(sorted(fallback, key=covered.__contains__, reverse=True))
+        for uci, penalty in promotion_risks.items():
+            bonuses[uci] -= penalty
         for uci, penalty in _mate_threats(belief.positions, moves).items():
             bonuses[uci] -= penalty
     last = latest_move(belief)
@@ -242,6 +250,61 @@ def _cover_runner(
             if move.to_square == target or (board.is_attacked_by(us, square) and board.is_attacked_by(us, target)):
                 bonuses[moves[move]] += weights.recapture
             board.pop()
+
+
+def _material_gain(board: chess.Board, move: chess.Move) -> float:
+    captured = chess.PAWN if board.is_en_passant(move) else board.piece_type_at(move.to_square)
+    gain = PIECE_VALUES.get(captured, 0)
+    if move.promotion:
+        gain += PIECE_VALUES[move.promotion] - PIECE_VALUES[chess.PAWN]
+    return gain
+
+
+def _reply_gain(board: chess.Board, reply: chess.Move) -> float:
+    """Net gain if the reply can immediately be recaptured on its landing square."""
+    gain = _material_gain(board, reply)
+    board.push(reply)
+    if any(board.generate_legal_captures(to_mask=chess.BB_SQUARES[reply.to_square])):
+        gain -= PIECE_VALUES[board.piece_type_at(reply.to_square)]
+    board.pop()
+    return gain
+
+
+def _promotion_risks(
+    boards: Sequence[chess.Board], runner: chess.Square | None, moves: Mapping[chess.Move, str]
+) -> dict[str, float]:
+    """Price a checking pawn or a recent runner one move from queening."""
+    trail = chess.BB_SQUARES[runner] if runner is not None else 0
+    losses = {}
+    counts = {}
+    for board in boards:
+        rank = chess.BB_RANK_2 if board.turn else chess.BB_RANK_7
+        pawns = board.pawns & board.occupied_co[not board.turn] & rank & (trail | board.checkers_mask())
+        if not pawns:
+            continue
+        for move in board.generate_legal_moves():
+            if move not in moves:
+                continue
+            uci = moves[move]
+            gain = _material_gain(board, move)
+            board.push(move)
+            worst = max(
+                (
+                    _reply_gain(board, reply)
+                    for reply in board.generate_legal_moves(from_mask=pawns)
+                    if reply.promotion == chess.QUEEN
+                ),
+                default=0,
+            )
+            board.pop()
+            counts[uci] = counts.get(uci, 0) + 1
+            if worst > gain:
+                losses[uci] = losses.get(uci, 0) + worst - gain
+    # Average over the threats this attempt can actually answer. Distinguish
+    # a proven defense on those boards from an unsupported blind attempt.
+    if not losses:
+        return {}
+    return {uci: losses.get(uci, 0) / count for uci, count in counts.items()}
 
 
 def _mate_threats(positions: Sequence[str], moves: Mapping[chess.Move, str]) -> dict[str, float]:
@@ -418,7 +481,14 @@ def _tactics(
         if not protected and board.occupied_co[color].bit_count() == 2:
             # Losing the last source of mating material can only draw or lose.
             value *= 2
-        if protected:
+        if protected and moved in (chess.ROOK, chess.QUEEN) and board.is_check():
+            # A king often guards the interposition square. Verify that it
+            # can recapture, and price the actual attacker in this world.
+            board.push(move)
+            replies = board.generate_legal_captures(to_mask=chess.BB_SQUARES[target])
+            value = max(0, max((_reply_gain(board, reply) for reply in replies), default=0))
+            board.pop()
+        elif protected:
             value = max(0, value - (100 if bargain else 320))
         score -= value * weights.exposure * (1 if contact else 0.425)
     # A pin, countercheck or capture can save a stationary queen.

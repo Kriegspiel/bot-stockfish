@@ -275,3 +275,57 @@ def test_promotion_incompatible_with_silence_cannot_enter_the_pool():
     after = _advance([board], Event(False), chess.BLACK, random.Random(9), runner=chess.F7)
     assert after
     assert all(b.piece_type_at(chess.F8) not in (chess.QUEEN, chess.ROOK) for b in after)
+
+
+@pytest.mark.parametrize(
+    "ruleset,announcement,excluded",
+    [
+        ("wild16", "0 pawn tries", True),
+        ("wild16", "No pawn captures", True),
+        ("wild16", "1 pawn try", False),
+        ("wild16", None, False),
+        ("cincinnati", "No pawn captures", True),
+        ("cincinnati", "Has pawn capture", False),
+        ("cincinnati", None, False),
+        ("berkeley", None, False),
+        ("berkeley", "No pawn captures", False),
+    ],
+)
+def test_recovery_uses_the_call_before_the_capture_only(ruleset, announcement, excluded):
+    statuses = [{"kind": "status", "message": announcement}] if announcement else []
+    state = {
+        "rule_variant": ruleset,
+        "your_color": "white",
+        "your_fen": "8/8/8/8/8/8/8/2R4K w - - 0 1",
+        "allowed_moves": ["c1c2", "h1h2"],
+        "material_summary": {"black": {"pieces_remaining": 2, "pawns_captured": 7}},
+        "scoresheet": {"turns": [
+            {
+                "white": [{"actor": "self", "move_uci": "a2c2"}],
+                "black": [
+                    *statuses,
+                    {"actor": "opponent", "kind": "illegal_move"},
+                    {"actor": "opponent", "message": "Piece captured at C2"},
+                ],
+            },
+            {"white": [{"kind": "status", "message": "No pawn captures"}]},
+        ]},
+    }
+    belief = BeliefState.from_api_state(state)
+    assert len(belief.events) == 2
+    assert runner_square(belief) == (None if excluded else chess.C2)
+    advanced = replace(belief, events=(*belief.events, Event(True, "h1h2"), Event(False)))
+    assert runner_square(advanced) == (None if excluded else chess.C1)
+
+    # A pawn on c2 might have been cached by an older version. The rook
+    # guards c2, so if the king and pawn are both excluded, allow a promotion.
+    pawn = "7k/8/8/8/8/8/2p5/2R4K w - - 0 1"
+    snapshot = {"positions": [pawn], "position_cursor": len(belief.events)}
+    boards = track_positions(belief, snapshot)
+    assert boards
+    assert all(bool(chess.Board(fen).pawns & chess.BB_C2) != excluded for fen in boards)
+    if excluded:
+        recovered = track_positions(belief, None)
+        assert recovered
+        for fen in recovered:
+            assert chess.Board(fen).piece_type_at(chess.C2) in (chess.QUEEN, chess.ROOK, chess.BISHOP, chess.KNIGHT)

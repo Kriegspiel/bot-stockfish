@@ -1,5 +1,19 @@
 # Release Notes
 
+## 1.5.0 — Promotion defense and capture evidence
+
+- Respect an explicit Wild 16 or Cincinnati call of no pawn captures when
+  restoring and rebuilding positions after the opponent takes a piece.
+  Keep possible pawn captures when the referee gave no information.
+- Check whether a pawn giving check or advancing after a recent capture can
+  promote to a queen on the next move. Compare material gained, possible
+  recaptures and alternative defenses after a refusal. Skip this screen on
+  short clocks. Stockfish keeps its existing search time and sample limits.
+- For a guarded queen or rook blocking check, test the immediate legal
+  exchange before scoring the block.
+- Dependencies, runtime settings and checkpoint formats are unchanged.
+  Use a fresh tuning state when evaluating this release.
+
 ## 1.4.0 — Stockfish review of planned attempts
 
 - When Stockfish omits a planned move from its best lines, compare that move
