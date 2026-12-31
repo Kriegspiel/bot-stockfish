@@ -216,6 +216,20 @@ def ranked_actions_with_engine(
         and move.from_square % 8 != move.to_square % 8
         and not (last and not last.ours and last.capture_square == move.to_square)
     }
+    if last and not last.ours and last.checks:
+        king = visible.king(belief.color)
+        king_steps = {uci for move, uci in moves.items() if move.from_square == king}
+        # Compare flights with blind king captures only when every sample
+        # requires a king move. Otherwise the retry cost can promote a
+        # dangerous interposition over a tactical escape.
+        if all(king_steps.issuperset(row) for row in outcomes):
+            probes.update(
+                uci
+                for move, uci in moves.items()
+                if uci in king_steps
+                and move.to_square != last.capture_square
+                and _along_checking_line(move, last.checks)
+            )
     plan = _attempt_plan(fallback, outcomes, bonuses, config.weights.retry, probes=probes)
     if reviews:
         second = replace(limit, time=seconds * 0.3) if seconds else limit
@@ -521,6 +535,14 @@ def _tactics(
     return score
 
 
+def _along_checking_line(move: chess.Move, checks: tuple[str, ...]) -> bool:
+    # A king step along a checked rank or file can only take an adjacent
+    # checker. A diagonal check could come from a pawn, allowing an escape
+    # along the same diagonal without capturing anything.
+    direction = check_direction(move.to_square, move.from_square)
+    return direction in ("CHECK_FILE", "CHECK_RANK") and direction in checks
+
+
 def _route_bonuses(
     belief: BeliefState, visible: chess.Board, moves: Mapping[chess.Move, str], weights: Weights
 ) -> dict[str, float]:
@@ -574,12 +596,9 @@ def _route_bonuses(
             score -= costs.get(uci[:4], 0)
         if uci[:4] in rejected:
             score -= 2000
-        if opponent and opponent.checks and piece == chess.KING:
-            # An accepted step along a checking file or rank necessarily
-            # takes the adjacent checker. Try it before a quiet escape.
-            direction = check_direction(move.to_square, move.from_square)
-            if direction in ("CHECK_FILE", "CHECK_RANK") and direction in opponent.checks:
-                score += 190
+        if opponent and piece == chess.KING and _along_checking_line(move, opponent.checks):
+            # Reward a successful capture separately from its retry cost.
+            score += 190
         if opponent and opponent.capture_square == move.to_square:
             # Prefer a low-cost recapture. The opponent knows exactly
             # where to try the immediate reply even with no board view.
@@ -637,8 +656,8 @@ def _attempt_plan(
         engine = sum(analysed) / len(analysed) if analysed else -80
         retry_cost = retry * (1 - len(accepted) / len(outcomes))
         if uci in probes:
-            # Berkeley offers every blind diagonal. Charge the expected
-            # refusals per success, not just the risk of one rejection.
+            # A blind capture can fail on nearly every board. Charge
+            # expected refusals per success in the surviving sample.
             retry_cost *= len(outcomes) / len(accepted)
         return bonus + tactical + engine - retry_cost
 
@@ -673,9 +692,9 @@ def fallback_ranked_actions(belief: BeliefState) -> tuple[str, ...]:
     board = visible_board(belief.visible_fen)
     last = latest_move(belief)
     capture = last.capture_square if last and not last.ours else None
-    checked = bool(last and not last.ours and last.checks)
+    checks = last.checks if last and not last.ours else ()
     scores = [
-        (uci, _fallback_score(belief, board=board, uci=uci, latest_capture=capture, checked=checked)) for uci in actions
+        (uci, _fallback_score(belief, board=board, uci=uci, latest_capture=capture, checks=checks)) for uci in actions
     ]
     order = _distinct_routes([uci for uci, _ in sorted(scores, key=lambda item: (-item[1], item[0]))])
     return _feasible_first(belief, board, order) if board else order
@@ -753,7 +772,7 @@ def _fallback_score(
     board: chess.Board | None,
     uci: str,
     latest_capture: chess.Square | None,
-    checked: bool,
+    checks: tuple[str, ...],
 ) -> float:
     move = parse_move(uci)
     if move is None:
@@ -775,7 +794,9 @@ def _fallback_score(
                 score += 90.0
         if latest_capture is not None and move.to_square == latest_capture:
             score += 260.0
-        elif checked and piece.piece_type in (chess.QUEEN, chess.ROOK):
+        elif checks and piece.piece_type == chess.KING and _along_checking_line(move, checks):
+            score -= 60
+        elif checks and piece.piece_type in (chess.QUEEN, chess.ROOK):
             # Try a king escape before risking a major on a checking line.
             score -= 100
     score += _centrality(move.to_square) * 4.0

@@ -1,5 +1,17 @@
 # Release Notes
 
+## 1.6.0 — King escapes under rank and file checks
+
+- When only king moves escape check in the samples, account for how often
+  an attempt to capture the checker would fail. Keep the priority for a
+  recapture on an announced square. Preserve the tactical comparison when
+  another piece can answer check.
+- On a short clock or after the samples run out, prefer a king step off
+  the checked rank or file to a blind capture along it. Diagonal checks
+  keep their previous treatment because a pawn can give check.
+- Stockfish search limits, dependencies, settings and checkpoints are
+  unchanged. Use a fresh tuning state for this version.
+
 ## 1.5.0 — Promotion defense and capture evidence
 
 - Respect an explicit Wild 16 or Cincinnati call of no pawn captures when
