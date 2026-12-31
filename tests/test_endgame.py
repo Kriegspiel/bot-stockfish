@@ -41,6 +41,48 @@ def test_avoids_stalemate_and_hanging_the_queen_when_mate_is_unavailable():
     assert rank_lone_king(belief)[0] == "g6g5"
 
 
+@pytest.mark.parametrize(
+    "fen, capture, target",
+    [
+        ("8/P7/8/8/8/8/3PP3/4K2R w - - 0 1", chess.C1, "a7a8"),
+        ("4k2r/3pp3/8/8/8/8/p7/8 b - - 0 1", chess.C8, "a2a1"),
+    ],
+)
+def test_equal_safe_promotions_prefer_stronger_pieces(fen, capture, target):
+    actions = tuple(target + suffix for suffix in "bnqr")
+    belief = position(fen, events=(Event(False, capture_square=capture),), actions=actions)
+    assert rank_lone_king(belief) == tuple(target + suffix for suffix in "qrbn")
+
+
+def test_promotion_tie_does_not_preempt_another_route():
+    belief = position(
+        "8/7P/8/8/8/8/3PP3/R2K4 w - - 0 1",
+        events=(Event(False, capture_square=chess.F1),),
+        actions=("h7h8b", "h7h8q", "d2d3"),
+    )
+    assert rank_lone_king(belief) == ("d2d3", "h7h8q", "h7h8b")
+
+
+def test_rook_wins_a_safe_tie_when_a_queen_would_stalemate():
+    # On g1 the enemy king can only reach h1. A queen or bishop on a8
+    # takes away that last flight square. Use the short-clock search.
+    belief = position(
+        "8/P7/8/8/8/8/R7/4K3 w - - 0 1",
+        events=(Event(False, capture_square=chess.G1),),
+        actions=("a7a8b", "a7a8n", "a7a8q", "a7a8r"),
+    )
+    assert rank_lone_king(replace(belief, seconds_left=5)) == ("a7a8r", "a7a8n", "a7a8b", "a7a8q")
+
+
+def test_a_knight_can_still_restrict_the_king_better_than_a_queen():
+    belief = position(
+        "8/P7/8/8/3K4/8/3PP3/7R w - - 0 1",
+        events=(Event(False, capture_square=chess.C6),),
+        actions=("a7a8b", "a7a8n", "a7a8q", "a7a8r"),
+    )
+    assert rank_lone_king(belief)[0] == "a7a8n"
+
+
 def test_refusals_intersect_without_advancing_the_enemy_king():
     one = position(events=(Event(True, "f6g7", move_done=False),))
     two = replace(one, events=one.events + (Event(True, "f6f7", move_done=False),))
