@@ -567,8 +567,18 @@ def test_speculative_capture_requires_a_legal_threat_and_distinct_quiet_boards(p
 def test_stockfish_confirms_the_danger_of_an_empty_landing():
     from stockfish_bot.policy import _speculative_capture_risk
 
-    boards = [chess.Board(fen) for fen in (_PRIZE, _ATTACKED, _QUIET)]
-    rows = [{u: (0, s) for u in ("d2d5", "d2a2", "d2c2")} for s in (0, None, None)]
+    # Engine versions disagree on the precise value of a rook in a
+    # lost ending. Use a forced mate as the alternative on the open file.
+    boards = [
+        chess.Board("7k/6pp/n7/3q4/8/8/3R4/2K5 w - - 0 1"),
+        chess.Board("7k/q5pp/8/8/5n2/8/3R4/2K5 w - - 0 1"),
+        chess.Board("7k/q5pp/n7/8/8/8/3R4/2K5 w - - 0 1"),
+    ]
+    assert boards[1].san(chess.Move.from_uci("d2d8")) == "Rd8#"
+    rows = [
+        {u: (0, score) for u in ("d2d5", "d2a2", "d2d8") if board.is_legal(chess.Move.from_uci(u))}
+        for board, score in zip(boards, (0, None, None))
+    ]
     with chess.engine.SimpleEngine.popen_uci("stockfish") as engine:
         risk = _speculative_capture_risk(engine, chess.engine.Limit(depth=6), boards, "d2d5", rows)
     assert risk and risk.uci == "d2d5" and risk.positions == (1, 2) and risk.score <= -400
