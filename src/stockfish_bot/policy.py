@@ -243,12 +243,18 @@ def ranked_actions_with_engine(
         # Check just one risky capture, possibly outside the UCI sample.
         # The two searches must fit in unused review slots.
         risk = None
-        if not cautious and spare >= 2 and visible.queens:
+        queen_review = not cautious and bool(visible.queens)
+        if spare >= 2 and queen_review:
             risk = _queen_risk(engine, second, outcome_boards, plan, outcomes)
         elif spare >= 2 and not (last and (last.checks or last.capture_square is not None)):
             risk = _speculative_capture_risk(engine, second, outcome_boards, plan[0], outcomes)
         if changed or risk:
             plan = _attempt_plan(fallback, outcomes, bonuses, config.weights.retry, probes=probes, risk=risk)
+            # A different move cannot resolve an uncertain target if it
+            # relies on the square being empty. Require the replacement
+            # to work wherever the original speculative move was legal.
+            if risk and not queen_review and any(risk.uci in row and plan[0] not in row for row in outcomes):
+                plan = _attempt_plan(fallback, outcomes, bonuses, config.weights.retry, probes=probes)
     return _feasible_first(belief, visible, plan)
 
 

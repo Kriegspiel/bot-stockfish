@@ -543,6 +543,35 @@ def test_review_checks_a_possible_empty_landing(rule, clock, samples, public_cap
         assert calls[-1][1:] == (_ATTACKED, {"d2a2", "d2d5"}, 2)
 
 
+def test_speculative_review_cannot_replace_a_capture_with_a_move_through_the_target():
+    # Stockfish prefers Rd7 to Rd5 when the knight could take on d5.
+    # Rd7 fails on the very board that predicted a queen on d5.
+    prize = "7k/7p/n7/3q4/8/8/3R4/6K1 w - - 0 1"
+    blocked = "1q5k/7p/8/8/3n4/8/3R4/6K1 w - - 0 1"
+    quiet = "1q5k/7p/n7/8/8/8/3R4/6K1 w - - 0 1"
+    danger = "1q5k/7p/8/8/8/4n3/3R4/6K1 w - - 0 1"
+    calls = []
+
+    class ReviewEngine(FakeEngine):
+        def analyse(self, board, limit, *, root_moves, multipv):
+            calls.append((board.fen(), {m.uci() for m in root_moves}))
+            self.scores["d2d5"] = -650 if board.knights & chess.BB_E3 else 0
+            return super().analyse(board, limit, root_moves=root_moves, multipv=multipv)
+
+    belief = BeliefState(
+        color=chess.WHITE,
+        visible_fen="8/8/8/8/8/8/3R4/6K1 w - - 0 1",
+        legal_actions=("d2d5", "d2d7", "d2a2", "d2b2", "d2c2"),
+        positions=(blocked,) * 7 + (prize,) + (blocked,) * 6 + (quiet, danger),
+        ruleset="cincinnati",
+    )
+    engine = ReviewEngine({"d2d7": -5, "d2b2": -10, "d2a2": -350, "d2c2": -350})
+    config = StockfishConfig(multipv=2, random_seed=8)
+    order = ranked_actions(belief, config=config, engine_factory=lambda _: engine)
+    assert calls[-1] == (danger, {"d2d7", "d2d5"})
+    assert order[0] == "d2d5"
+
+
 @pytest.mark.parametrize(
     "prize, first, second, score",
     [

@@ -8,6 +8,8 @@
   taking the arriving piece on at least one of them. Compare the move
   with a Stockfish alternative on that board. A loss of at least 400
   centipawns can lower its ranking while both positions remain possible.
+  The replacement must be legal on every sampled board where the
+  original move was legal.
 - Keep the existing Wild 16 queen review first. Skip the new comparison
   after an announced check or capture, below ten seconds or without
   two unused review slots. The time limit, fallback, dependencies,

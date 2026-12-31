@@ -85,6 +85,9 @@ any of the three rulesets can still finish.
    on an empty square. On one of those boards the opponent must be able
    to take the arriving piece. Use that board for the same Stockfish
    comparison and apply the same limits while both positions survive.
+   Keep the original ranking if the replacement would fail on any
+   sampled board that allowed the original move. In particular, a move
+   beyond the disputed square would fail if the target were there.
    A pawn capture call in Cincinnati only says a pawn can capture
    somewhere. It does not confirm a target for a rook or queen.
 
