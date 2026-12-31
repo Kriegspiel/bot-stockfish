@@ -224,6 +224,111 @@ def test_fallback_uses_current_capture_only_and_recognizes_check_evasions():
     assert fallback_ranked_actions(checked)[0] == "e1f1"
 
 
+# Two independent placements confirm Qg7#. Qf5 stays legal throughout.
+_MATE_A = "7k/ppp2Q2/7B/8/8/1K6/8/8 w - - 0 1"
+_MATE_B = "7k/1pp2Q2/p6B/8/8/1K6/8/8 w - - 0 1"
+_NO_MATE = "3k4/ppp2Q2/7B/8/8/1K6/8/8 w - - 0 1"
+
+
+@pytest.mark.parametrize(
+    "positions, require_all, expected",
+    [
+        ((_MATE_A,), False, False),
+        ((_MATE_A, _MATE_A.replace("0 1", "2 2")), False, False),
+        ((_MATE_A, _MATE_B), True, True),
+        ((_MATE_A, _MATE_B, _NO_MATE), False, True),
+        ((_MATE_A, _MATE_B, _NO_MATE), True, False),
+        ((_MATE_A, _MATE_B, _NO_MATE, _NO_MATE.replace("ppp2Q2", "1pp2Q2")), False, False),
+        ((_MATE_A, _MATE_B, "8/5Q2/7B/8/8/1K6/8/1k6 w - - 0 1"), False, False),  # Stalemate.
+        ((_MATE_A, _MATE_B, "7k/pp3Q2/7B/8/3n4/1K6/8/8 w - - 0 1"), False, False),  # In check.
+    ],
+)
+def test_supported_mate_checks_legality_stalemate_and_distinct_majority(positions, require_all, expected):
+    from stockfish_bot.policy import _supported_mate
+
+    assert all(chess.Board(fen).is_valid() for fen in positions)
+    assert _supported_mate(chess.Move.from_uci("f7g7"), positions, require_all=require_all) is expected
+
+
+@pytest.mark.parametrize(
+    "rule, clock, distance, pawn_call, first",
+    [
+        ("berkeley", 1200, 1, False, "f7g7"),
+        ("berkeley", 1200, 2, False, "f7f5"),
+        ("berkeley", 5, 1, False, "f7f5"),
+        ("wild16", 1200, 1, True, "e3d4"),
+        ("cincinnati", 1200, 1, True, "e3d4"),
+        ("cincinnati", 1200, 1, False, "f7g7"),
+    ],
+)
+def test_mate_credit_uses_existing_uci_lines_and_respects_pawn_calls(rule, clock, distance, pawn_call, first):
+    from stockfish_bot.evidence import Event
+
+    class MateEngine(FakeEngine):
+        def analyse(self, board, limit, *, root_moves, multipv):
+            assert all(board.is_legal(m) for m in root_moves)
+            calls.append(limit.time)
+            lines = super().analyse(board, limit, root_moves=root_moves, multipv=multipv)
+            if board.king(chess.BLACK) == chess.H8:
+                for line in lines:
+                    if line["pv"][0].uci() == "f7g7":
+                        line["score"] = chess.engine.PovScore(chess.engine.Mate(distance), chess.WHITE)
+            return lines
+
+    calls = []
+    last = Event(
+        False,
+        pawn_tries=1 if rule == "wild16" else None,
+        has_pawn_capture=pawn_call if rule == "cincinnati" else None,
+    )
+    visible = "8/5Q2/7B/8/8/1K6/8/8 w - - 0 1"
+    positions = (_MATE_A, _MATE_B, _NO_MATE)
+    if pawn_call:
+        visible = visible.replace("1K6", "1K2P3")
+        positions = tuple(fen.replace("/8/1K6/", "/3p4/1K2P3/") for fen in positions)
+    belief = BeliefState(
+        color=chess.WHITE,
+        visible_fen=visible,
+        legal_actions=("f7g7", "e3d4" if pawn_call else "f7f5"),
+        positions=positions,
+        events=(last,),
+        seconds_left=clock,
+        ruleset=rule,
+    )
+    order = ranked_actions(belief, config=StockfishConfig(random_seed=2), engine_factory=lambda _: MateEngine({}))
+    assert order[0] == first
+    assert set(order) == set(belief.legal_actions)
+    assert calls == [0.05] * (2 if clock == 5 else 3)
+
+
+@pytest.mark.skipif(not shutil.which("stockfish"), reason="local Stockfish binary required")
+@pytest.mark.parametrize("color", [chess.WHITE, chess.BLACK])
+def test_uci_mate_outweighs_the_kings_illegal_recapture(color):
+    from stockfish_bot.policy import Weights, _tactics
+
+    boards = [chess.Board(fen) for fen in (_MATE_A, _MATE_B)]
+    visible = chess.Board("8/5Q2/7B/8/8/1K6/8/8 w - - 0 1")
+    if color == chess.BLACK:
+        boards = [b.mirror() for b in boards]
+        visible = visible.mirror()
+    mate, quiet = ("f7g7", "f7f5") if color else ("f2g2", "f2f4")
+    for board in boards:
+        move = chess.Move.from_uci(mate)
+        assert _tactics(board, move, Weights()) < 0
+        board.push(move)
+        assert board.is_checkmate()
+        board.pop()
+    belief = BeliefState(
+        color=color,
+        visible_fen=visible.fen(),
+        legal_actions=(quiet, mate),
+        positions=tuple(b.fen() for b in boards),
+        ruleset="berkeley",
+    )
+    config = StockfishConfig(stockfish_path="stockfish", time_limit_seconds=0, depth=4)
+    assert ranked_actions(belief, config=config) == (mate, quiet)
+
+
 def test_mate_threat_outside_engine_sample_beats_a_speculative_pawn_capture():
     from stockfish_bot.policy import _mate_threats
 

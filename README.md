@@ -67,6 +67,19 @@ any of the three rulesets can still finish.
    Stockfish samples to consider a blockade or a capture on the predicted
    promotion square.
 
+   In positions with more than three enemy pieces, Stockfish can find
+   a mate in one that the material estimate discounts. For instance, a
+   king attacks every adjacent square but cannot take a protected queen.
+   Check each mate in one reported in the initial engine pass against
+   every position in the pool. Require a legal move on every board, no
+   stalemates and mate on a strict majority, with at least two distinct
+   mating positions. A positive Wild 16 or Cincinnati pawn call guarantees
+   a capture opportunity, so in that case require mate on every board.
+   Use the usual mate reward only where the move actually gives mate.
+   Keep the original scores elsewhere. This validation makes no additional
+   engine requests and is skipped below ten seconds. With at most three
+   enemy pieces the existing tactical check still tests each legal move.
+
    In Wild 16, when the ordinary queen discount is inactive, check for
    a planned queen capture of a pawn, knight or bishop that would reveal
    the queen's square. Require two distinct positions in the tactical

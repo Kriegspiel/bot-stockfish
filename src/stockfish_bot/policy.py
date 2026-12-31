@@ -29,6 +29,8 @@ from stockfish_bot.positions import (
 
 logger = logging.getLogger(__name__)
 EngineFactory = Callable[[str], chess.engine.SimpleEngine]
+_MATE_SCORE = 100000
+_MATE_REWARD = 1800.0
 PIECE_VALUES = {
     chess.PAWN: 100.0,
     chess.KNIGHT: 320.0,
@@ -161,6 +163,7 @@ def ranked_actions_with_engine(
     outcomes = []
     outcome_boards = []
     reviews = []
+    mate_roots = set()
     threatened = [_attacked_queens(board) for board in boards]
     if sum(map(bool, threatened)) * 3 < len(boards):
         threatened = [0] * len(boards)
@@ -187,6 +190,9 @@ def ranked_actions_with_engine(
                 limit=first,
                 multipv=config.multipv,
             )
+            # Small endings already check each legal move for mate in _tactics.
+            if ample_time and board.occupied_co[not board.turn].bit_count() > 3:
+                mate_roots.update(m for m, score in lines.items() if score == _MATE_SCORE - 1)
             scores = _relative_scores(lines, legal, config.missing_multipv_margin)
             if review and lines:
                 reviews.append((len(outcomes), board, lines))
@@ -195,6 +201,20 @@ def ranked_actions_with_engine(
         )
     if not outcomes:
         return fallback
+    last = latest_move(belief)
+    for move in mate_roots:
+        # A pawn call guarantees a capture opportunity. Require unanimity
+        # before favoring a possible mate over that material.
+        if not _supported_mate(move, belief.positions, require_all=bool(last and last.pawn_capture_available)):
+            continue
+        uci = moves[move]
+        for board, row in zip(outcome_boards, outcomes):
+            # A king can attack a defended square without being able to
+            # capture there. Replace the exposure cost only on mating boards.
+            board.push(move)
+            if board.is_checkmate():
+                row[uci] = (_MATE_REWARD, row[uci][1])
+            board.pop()
     bonuses = _route_bonuses(belief, visible, moves, config.weights)
     if runner is not None and _has_runner(boards[0], runner):
         _cover_runner(boards[0], runner, moves, bonuses, config.weights)
@@ -209,7 +229,6 @@ def ranked_actions_with_engine(
             bonuses[uci] -= penalty
         for uci, penalty in _mate_threats(belief.positions, moves).items():
             bonuses[uci] -= penalty
-    last = latest_move(belief)
     probes = {
         uci
         for move, uci in moves.items()
@@ -339,6 +358,23 @@ def _promotion_risks(
     if not losses:
         return {}
     return {uci: losses.get(uci, 0) / count for uci, count in counts.items()}
+
+
+def _supported_mate(move: chess.Move, positions: Sequence[str], *, require_all: bool) -> bool:
+    """Check a Stockfish mate in one against the entire player-view pool."""
+    mates = 0
+    placements = set()
+    for fen in positions:
+        board = chess.Board(fen)
+        if not board.is_legal(move):
+            return False
+        board.push(move)
+        if board.is_checkmate():
+            mates += 1
+            placements.add(board.board_fen())
+        elif require_all or board.is_stalemate():
+            return False
+    return len(placements) >= 2 and 2 * mates > len(positions)
 
 
 def _mate_threats(positions: Sequence[str], moves: Mapping[chess.Move, str]) -> dict[str, float]:
@@ -647,7 +683,7 @@ def _tactics(
         board.push(move)
         check = board.is_check()
         if not any(board.generate_legal_moves()):
-            score = 1800 if check else -1200
+            score = _MATE_REWARD if check else -1200
         elif board.is_insufficient_material():
             score = -800
         elif check:
@@ -906,7 +942,7 @@ def _engine_score(info: Mapping[str, Any], *, color: chess.Color) -> float | Non
     score = info.get("score")
     if not isinstance(score, chess.engine.PovScore):
         return None
-    value = score.pov(color).score(mate_score=100000)
+    value = score.pov(color).score(mate_score=_MATE_SCORE)
     return float(value) if value is not None else None
 
 
