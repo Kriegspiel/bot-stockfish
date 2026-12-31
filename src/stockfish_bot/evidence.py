@@ -1,4 +1,4 @@
-"""Read only the Wild 16 referee's player projection, once per visible event."""
+"""Read only the Kriegspiel referee's player projection, once per visible event."""
 
 from __future__ import annotations
 
@@ -29,6 +29,11 @@ class Event:
     capture_square: chess.Square | None = None
     captured_kind: str | None = None
     pawn_tries: int | None = None  # The next side's count, after this move.
+    has_pawn_capture: bool | None = None  # Cincinnati announces existence only.
+
+    @property
+    def pawn_capture_available(self) -> bool:
+        return bool(self.pawn_tries or self.has_pawn_capture)
 
 
 def check_direction(attacker: chess.Square, king: chess.Square) -> str | None:
@@ -68,16 +73,20 @@ def _rows(state: Mapping[str, Any]):
             yield row, side
 
 
-def read_events(state: Mapping[str, Any], viewer: str) -> tuple[Event, ...]:
+def read_events(state: Mapping[str, Any], viewer: str, *, ruleset: str | None = None) -> tuple[Event, ...]:
+    ruleset = ruleset or state.get("rule_variant") or "wild16"
     events: list[Event] = []
     for row, side in _rows(state):
         message = row.get("message") or row.get("announcement") or " ".join(map(str, row.get("messages") or ()))
         text = str(message).lower()
         hint = _TRIES.search(text)
-        if row.get("kind") == "status" or hint or text == "no pawn captures":
+        if row.get("kind") == "status" or hint or text in ("no pawn captures", "has pawn capture"):
             count = int(hint[1]) if hint else 0 if "no pawn captures" in text else None
-            if events and events[-1].move_done and count is not None:
-                events[-1] = replace(events[-1], pawn_tries=count)
+            if events and events[-1].move_done:
+                if ruleset == "wild16" and count is not None:
+                    events[-1] = replace(events[-1], pawn_tries=count)
+                elif ruleset == "cincinnati" and text in ("has pawn capture", "no pawn captures"):
+                    events[-1] = replace(events[-1], has_pawn_capture=text == "has pawn capture")
             continue
 
         actor = row.get("actor")
@@ -103,15 +112,21 @@ def read_events(state: Mapping[str, Any], viewer: str) -> tuple[Event, ...]:
             checks = ("CHECK_DOUBLE",)
         count = row.get("next_turn_pawn_tries")
         illegal = row.get("kind") == "illegal_move" or "illegal move" in text or text == "illegal_move"
+        move_done = bool(row.get("move_done", not illegal))
+        # A public opponent retry has no visible route and does not change the board.
+        if not ours and not move_done:
+            continue
+        available = row.get("next_turn_has_pawn_capture")
         events.append(
             Event(
                 ours=ours,
                 uci=uci if ours and isinstance(uci, str) else None,
-                move_done=bool(row.get("move_done", not illegal)),
+                move_done=move_done,
                 checks=checks,
                 capture_square=chess.parse_square(square) if square in chess.SQUARE_NAMES else None,
-                captured_kind=str(kind).upper() if kind else None,
-                pawn_tries=count if type(count) is int and count >= 0 else None,
+                captured_kind=str(kind).upper() if kind and ruleset != "berkeley" else None,
+                pawn_tries=count if ruleset == "wild16" and type(count) is int and count >= 0 else None,
+                has_pawn_capture=available if ruleset == "cincinnati" and isinstance(available, bool) else None,
             )
         )
     return tuple(events)

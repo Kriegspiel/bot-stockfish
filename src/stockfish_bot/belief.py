@@ -1,4 +1,4 @@
-"""Public-state belief helpers for the Stockfish Wild 16 bot."""
+"""Public-state belief helpers for the Stockfish Kriegspiel bot."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import chess
 from stockfish_bot.evidence import Event, read_events
 
 WILD16_RULESET = "wild16"
+SUPPORTED_RULESETS = (WILD16_RULESET, "cincinnati", "berkeley")
 CAPTURE_SQUARE_PATTERN = re.compile(r"\b([A-H][1-8])\b", re.IGNORECASE)
 CHECK_CODES = {
     "CHECK_RANK",
@@ -56,8 +57,8 @@ class BeliefState:
     opponent_pieces: tuple[float, ...] = field(default_factory=lambda: (0.0,) * 64)
 
     def __post_init__(self) -> None:
-        if self.ruleset != WILD16_RULESET:
-            raise ValueError(f"only {WILD16_RULESET!r} is supported")
+        if self.ruleset not in SUPPORTED_RULESETS:
+            raise ValueError(f"unsupported ruleset {self.ruleset!r}")
         if len(self.opponent_king) != 64:
             raise ValueError("opponent_king must contain 64 probabilities")
         if len(self.opponent_pawns) != 64:
@@ -85,6 +86,7 @@ class BeliefState:
         referee_log = state.get("referee_log") if isinstance(state.get("referee_log"), list) else []
         priors = opponent_priors(visible_fen=visible_fen, color=color, material_summary=material_summary)
 
+        variant = str(ruleset or state.get("rule_variant") or WILD16_RULESET)
         ply = state.get("move_number")
         if ply is None and type(state.get("ply_count")) is int:
             ply = state["ply_count"] + 1
@@ -92,7 +94,7 @@ class BeliefState:
             color=color,
             visible_fen=visible_fen,
             legal_actions=tuple(move for move in allowed_moves if isinstance(move, str)),
-            ruleset=str(ruleset or state.get("rule_variant") or WILD16_RULESET),
+            ruleset=variant,
             ply=_bounded_int(ply, default=1, minimum=1, maximum=10000),
             game_id=str(state.get("game_id") or ""),
             game_state=str(state.get("state") or ""),
@@ -100,7 +102,7 @@ class BeliefState:
             possible_actions=tuple(action for action in possible_actions if isinstance(action, str)),
             material_summary=material_summary,
             referee_log=tuple(item for item in referee_log if isinstance(item, dict)),
-            events=read_events(state, color_name),
+            events=read_events(state, color_name, ruleset=variant),
             seconds_left=clock_remaining(state, color),
             opponent_king=priors.king,
             opponent_pawns=priors.pawns,
@@ -195,7 +197,10 @@ def apply_move_result_evidence(belief: BeliefState, *, uci: str, result: Mapping
     updated = belief
     capture_square = _capture_square(result)
     if capture_square is not None:
-        updated = _apply_capture(updated, square=capture_square, captured_kind=_capture_kind(result), decrement=True)
+        updated = _apply_capture(
+            updated, square=capture_square, captured_kind=_capture_kind(result),
+            decrement=True, landing=move.to_square,
+        )
     else:
         updated = _suppress_occupancy(updated, _path_and_target(move=move, piece=piece))
 
@@ -207,7 +212,7 @@ def opponent_priors(*, visible_fen: str, color: chess.Color, material_summary: d
     board = visible_board(visible_fen)
     occupied = set(board.piece_map()) if board is not None else set()
     opponent = not color
-    remaining, pawns = opponent_material_counts(opponent=opponent, material_summary=material_summary)
+    remaining, pawns = _expected_material(opponent=opponent, material_summary=material_summary)
     non_pawn_pieces = max(0, remaining - pawns - (1 if remaining > 0 else 0))
 
     return OpponentPriors(
@@ -215,6 +220,16 @@ def opponent_priors(*, visible_fen: str, color: chess.Color, material_summary: d
         pawns=_normalize(_pawn_weights(opponent=opponent, occupied=occupied), float(pawns)),
         pieces=_normalize(_piece_weights(opponent=opponent, occupied=occupied), float(non_pawn_pieces)),
     )
+
+
+def _expected_material(*, opponent: chess.Color, material_summary: Mapping[str, Any]) -> tuple[int, float]:
+    remaining, maximum = opponent_material_counts(opponent=opponent, material_summary=material_summary)
+    side = material_summary.get(chess.COLOR_NAMES[opponent])
+    # Berkeley only gives the total. The hard upper bound is useful for rejecting
+    # impossible boards, but it would assign zero probability to surviving pieces.
+    if isinstance(side, Mapping) and side.get("pawns_captured") is None:
+        return remaining, max(0, remaining - 1) * 8 / 15
+    return remaining, float(maximum)
 
 
 def opponent_material_counts(*, opponent: chess.Color, material_summary: Mapping[str, Any]) -> tuple[int, int]:
@@ -283,12 +298,13 @@ def _apply_capture(
     square: chess.Square,
     captured_kind: str | None,
     decrement: bool,
+    landing: chess.Square | None = None,
 ) -> BeliefState:
     king = list(belief.opponent_king)
     pawns = list(belief.opponent_pawns)
     pieces = list(belief.opponent_pieces)
     totals = _effective_totals(belief)
-    captured_kind = (captured_kind or "").upper()
+    captured_kind = "" if belief.ruleset == "berkeley" else (captured_kind or "").upper()
 
     if captured_kind == "PAWN":
         pawns[square] = 0.0
@@ -298,6 +314,21 @@ def _apply_capture(
         pieces[square] = 0.0
         if decrement:
             totals["pieces"] = max(0.0, totals["pieces"] - 1.0)
+    elif belief.ruleset == "berkeley":
+        if decrement:
+            mass = pawns[square] + pieces[square]
+            if landing is not None and landing != square:
+                share = 1.0  # En passant identifies a pawn even without a type call.
+            elif chess.BB_SQUARES[square] & chess.BB_BACKRANKS:
+                share = 0.0
+            elif mass:
+                share = pawns[square] / mass
+            else:
+                share = totals["pawns"] / max(1.0, totals["pawns"] + totals["pieces"])
+            lost_pawns = min(totals["pawns"], max(share, 1.0 - totals["pieces"]))
+            totals["pawns"] -= lost_pawns
+            totals["pieces"] = max(0.0, totals["pieces"] - (1.0 - lost_pawns))
+        pawns[square] = pieces[square] = 0.0
     elif pawns[square] >= pieces[square]:
         pawns[square] = 0.0
         pieces[square] *= 0.25
@@ -384,8 +415,15 @@ def _renormalize_to_public_state(
 
 
 def _public_totals(belief: BeliefState) -> dict[str, float]:
-    remaining, pawns = opponent_material_counts(opponent=not belief.color, material_summary=belief.material_summary)
+    remaining, pawns = _expected_material(opponent=not belief.color, material_summary=belief.material_summary)
     king = 1.0 if remaining > 0 else 0.0
+    if belief.ruleset == "berkeley":
+        # Carry the estimated split across checkpoints while reconciling the
+        # total against the public count, including after missed turns.
+        previous = sum(belief.opponent_pawns)
+        total = previous + sum(belief.opponent_pieces)
+        if 0 < total <= 15 + 1e-8:
+            pawns = min(8.0, (remaining - king) * previous / total)
     return {"king": king, "pawns": float(pawns), "pieces": float(max(0, remaining - pawns - int(king)))}
 
 

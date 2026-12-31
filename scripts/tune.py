@@ -1,4 +1,4 @@
-"""Offline Wild 16 coordinate search. Only the local experiment file changes.
+"""Offline Kriegspiel coordinate search. Only the local experiment file changes.
 
 Each iteration screens one perturbation and tests promising candidates on
 fresh seeds. The sign test applies to one confirmation batch. Repeated
@@ -94,6 +94,7 @@ def experiment(args):
         "python": sys.version.split()[0],
         "chess": arena.chess.__version__,
         "seed": args.seed,
+        "ruleset": args.ruleset,
         "max_plies": args.max_plies,
     }
 
@@ -124,7 +125,8 @@ def batch(args, state, stage, seed, count, depth, samples):
             players = {"candidate": challenger, "opponent": rival}
             for pair_seed in range(seed + len(pairs), seed + count):
                 pair = [
-                    arena.play(players, color, pair_seed, args.max_plies)["outcome"] for color in ("white", "black")
+                    arena.play(players, color, pair_seed, args.max_plies, ruleset=args.ruleset)["outcome"]
+                    for color in ("white", "black")
                 ]
                 pairs.append(pair)
                 write_object(args.state, state)
@@ -195,6 +197,7 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ruleset", choices=arena.RULESETS, default="wild16")
     parser.add_argument("--state", type=Path, required=True, help="dedicated local tuning JSON, resumed if present")
     parser.add_argument("--iterations", type=int, default=1)
     parser.add_argument("--seed", type=int, default=1)

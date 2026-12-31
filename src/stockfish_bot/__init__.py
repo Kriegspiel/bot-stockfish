@@ -1,3 +1,3 @@
-"""Stockfish-backed Wild 16 Kriegspiel bot."""
+"""Stockfish-backed Kriegspiel bot for Wild 16, Cincinnati and Berkeley."""
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"

@@ -24,7 +24,9 @@ def args(tmp_path, monkeypatch, tune):
 
     monkeypatch.setattr(tune.arena, "player", player)
     monkeypatch.setattr(tune, "experiment", lambda a: {"seed": a.seed, "sources": "test"})
-    return SimpleNamespace(state=tmp_path / "tuning.json", iterations=1, seed=10, max_plies=400, stockfish="unused")
+    return SimpleNamespace(
+        state=tmp_path / "tuning.json", iterations=1, seed=10, max_plies=400, stockfish="unused", ruleset="wild16"
+    )
 
 
 def test_perturbation_schedule_is_bounded_and_covers_both_directions(tune):
@@ -56,7 +58,7 @@ def test_exact_pair_test_ignores_ties_and_counts_caps_conservatively(tune):
 def test_interrupt_replays_partial_pair_and_uses_fresh_confirmation_seeds(tune, args, monkeypatch):
     calls = []
 
-    def play(players, color, seed, max_plies):
+    def play(players, color, seed, max_plies, *, ruleset):
         depth, samples, candidate = players["candidate"]
         assert candidate == tune.propose(tune.DEFAULTS, 0)
         assert players["opponent"][2] == tune.DEFAULTS
@@ -84,7 +86,7 @@ def test_interrupt_replays_partial_pair_and_uses_fresh_confirmation_seeds(tune, 
 
 
 def test_strong_screen_cannot_promote_without_confirmation(tune, args, monkeypatch):
-    def play(players, color, seed, max_plies):
+    def play(players, color, seed, max_plies, *, ruleset):
         return {"outcome": "win" if seed < 14 else "draw"}
 
     monkeypatch.setattr(tune.arena, "play", play)
@@ -96,7 +98,7 @@ def test_strong_screen_cannot_promote_without_confirmation(tune, args, monkeypat
 
 
 def test_tied_screens_skip_confirmation_and_bound_history(tune, args, monkeypatch):
-    monkeypatch.setattr(tune.arena, "play", lambda *args: {"outcome": "draw"})
+    monkeypatch.setattr(tune.arena, "play", lambda *args, **kwargs: {"outcome": "draw"})
     args.iterations = 21
     tune.run(args)
     state = json.loads(args.state.read_text())
@@ -118,9 +120,12 @@ def test_changing_source_or_engine_invalidates_experiment(tune, tmp_path, monkey
     engine.write_bytes(b"local executable fixture")
     engine.chmod(0o700)
     monkeypatch.setitem(sys.modules, "kriegspiel", SimpleNamespace(__file__=str(game)))
-    args = SimpleNamespace(stockfish=str(engine), seed=1, max_plies=400)
+    args = SimpleNamespace(stockfish=str(engine), seed=1, max_plies=400, ruleset="wild16")
     initial = tune.experiment(args)
     assert initial == tune.experiment(args)
+    args.ruleset = "berkeley"
+    assert tune.experiment(args) != initial
+    args.ruleset = "wild16"
     game.write_text("version = 2")
     changed = tune.experiment(args)
     assert initial != changed
@@ -138,6 +143,7 @@ def test_scheduled_runs_do_not_overlap(tune, args):
 
 @pytest.mark.parametrize("white, black, accepted", [(6, 6, True), (8, 5, False), (5, 8, False)])
 def test_darkboard_gate_needs_wins_with_each_color_and_resumes_pairs(tune, args, monkeypatch, white, black, accepted):
+    args.ruleset = "cincinnati"
     args.darkboard_root = args.state.parent / "pinned-darkboard"
     seen = []
     interrupted = False
@@ -148,8 +154,9 @@ def test_darkboard_gate_needs_wins_with_each_color_and_resumes_pairs(tune, args,
             assert config.runtime_seeds and config.darkboard_seconds == 1 and config.time_limit == 0.05
         return nullcontext(source)
 
-    def play(players, color, seed, max_plies):
+    def play(players, color, seed, max_plies, *, ruleset):
         nonlocal interrupted
+        assert ruleset == "cincinnati"
         if players["opponent"] != "darkboard":
             assert 10 <= seed < 38
             return {"outcome": "win"}
@@ -177,9 +184,10 @@ def test_darkboard_gate_needs_wins_with_each_color_and_resumes_pairs(tune, args,
 
 
 def test_darkboard_gate_skips_weak_candidates_and_reserves_disjoint_seeds(tune, args, monkeypatch):
+    args.ruleset = "cincinnati"
     args.darkboard_root = args.state.parent
     args.iterations = 2
-    monkeypatch.setattr(tune.arena, "play", lambda *args: {"outcome": "draw"})
+    monkeypatch.setattr(tune.arena, "play", lambda *args, **kwargs: {"outcome": "draw"})
     tune.run(args)
     state = json.loads(args.state.read_text())
     assert [r["screen"]["seed"] for r in state["history"]] == [10, 46]
@@ -188,7 +196,9 @@ def test_darkboard_gate_skips_weak_candidates_and_reserves_disjoint_seeds(tune, 
 
 def test_darkboard_source_and_prior_are_part_of_the_experiment(tune, tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "kriegspiel", SimpleNamespace(__file__=str(tmp_path / "game.py")))
-    args = SimpleNamespace(stockfish=sys.executable, seed=1, max_plies=400, darkboard_root=tmp_path / "db")
+    args = SimpleNamespace(
+        stockfish=sys.executable, seed=1, max_plies=400, ruleset="wild16", darkboard_root=tmp_path / "db"
+    )
     with pytest.raises(FileNotFoundError):
         tune.experiment(args)
     search = args.darkboard_root / "src" / "darkboard_mcts" / "search.py"
