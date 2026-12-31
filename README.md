@@ -77,8 +77,17 @@ any of the three rulesets can still finish.
    on a line the checker already attacks. If the blocker has support,
    test the legal exchanges on that square. In the fallback, prefer a
    king escape to an unconfirmed major-piece block.
-   Plan retries using the boards where earlier attempts failed. Charge
-   blind Berkeley pawn captures for the expected refusals per success.
+   Plan retries using the boards where earlier attempts failed. A king
+   stepping along a checked rank or file must capture the adjacent checker.
+   When all sampled evasions move the king, weigh the expected refusals
+   per success, as for blind Berkeley pawn captures. Exempt a recapture on
+   an announced square. If a piece can block or take the checker, preserve
+   the tactical comparison with that defense. If refusals eliminate all
+   the king-only samples, try other king steps before blind captures along
+   the checking line. Keep the ordinary fallback when no samples were
+   analyzed. A diagonal check might come from a pawn, so the king may be
+   able to retreat along the diagonal.
+
    If the samples run out, return to the public fallback order and defer
    moves that risk heavy material losses. In either order, prioritize
    possible check evasions. Outside check, defer longer moves along

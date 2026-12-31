@@ -422,3 +422,106 @@ def test_checking_pawn_defense_survives_a_refuted_king_capture(clock, second):
     order = ranked_actions(belief, config=StockfishConfig(), engine_factory=lambda _: engine)
     assert order[:2] == ("d8e7", second)
     assert sorted(order) == sorted(belief.legal_actions)
+
+
+@pytest.mark.parametrize("ruleset", ["berkeley", "cincinnati", "wild16"])
+@pytest.mark.parametrize("mirror", [False, True])
+def test_king_probe_prices_rare_success_but_keeps_supported_and_announced_captures(ruleset, mirror):
+    from dataclasses import replace
+
+    from stockfish_bot.evidence import Event
+
+    # All samples agree on a rook next to the king. In fifteen of them
+    # a hidden pawn defends the rook, so the escape to d1 is more reliable.
+    safe = chess.Board("k7/8/8/8/5p2/8/4r3/4K3 w - - 0 1")
+    guarded = chess.Board("k7/8/8/8/8/5p2/4r3/4K3 w - - 0 1")
+    visible = chess.Board("8/8/8/8/8/8/8/4K3 w - - 0 1")
+    take, escape = "e1e2", "e1d1"
+    if mirror:
+        safe, guarded, visible = safe.mirror(), guarded.mirror(), visible.mirror()
+        take, escape = "e8e7", "e8d8"
+    for board in (safe, guarded):
+        assert board.is_valid() and board.is_check()
+        assert board.is_legal(chess.Move.from_uci(escape))
+        assert board.is_legal(chess.Move.from_uci(take)) == (board is safe)
+
+    check = Event(False, checks=("CHECK_FILE",))
+    belief = BeliefState(
+        color=visible.turn,
+        visible_fen=visible.fen(),
+        legal_actions=(take, escape),
+        ruleset=ruleset,
+        events=(check,),
+        positions=(safe.fen(),) + (guarded.fen(),) * 15,
+    )
+
+    def rank(view):
+        return ranked_actions(view, config=StockfishConfig(random_seed=12), engine_factory=lambda _: FakeEngine({}))
+
+    assert rank(belief) == (escape, take)
+    supported = replace(belief, positions=(safe.fen(),) * 15 + (guarded.fen(),))
+    assert rank(supported) == (take, escape)
+    announced = replace(check, capture_square=chess.Move.from_uci(take).to_square)
+    assert rank(replace(belief, events=(announced,))) == (take, escape)
+
+
+@pytest.mark.parametrize(
+    "check,probe,flight,first,fen",
+    [
+        ("CHECK_FILE", "c3c4", "c3b3", "c3b4", "2r4k/8/8/8/p7/2K5/8/8 w - - 0 1"),
+        ("CHECK_RANK", "c3d3", "c3c2", "c3d2", "7k/8/8/8/8/1pK4r/8/8 w - - 0 1"),
+    ],
+)
+def test_refuted_king_plan_prefers_flight_without_changing_the_no_engine_fallback(check, probe, flight, first, fen):
+    from dataclasses import replace
+
+    from stockfish_bot.evidence import Event
+
+    board = chess.Board(fen)
+    assert board.is_valid() and board.is_check()
+    assert [m for m in (first, probe, flight) if board.is_legal(chess.Move.from_uci(m))] == [first]
+    belief = BeliefState(
+        color=chess.WHITE,
+        visible_fen="8/8/8/8/8/2K5/8/8 w - - 0 1",
+        legal_actions=(first, probe, flight),
+        events=(Event(False, checks=(check,)),),
+        positions=(fen,),
+    )
+    assert ranked_actions(belief, engine_factory=lambda _: FakeEngine({})) == (first, flight, probe)
+    short = ranked_actions(replace(belief, seconds_left=2))
+    assert short == fallback_ranked_actions(belief)
+    assert short.index(probe) < short.index(flight)
+
+
+def test_diagonal_pawn_check_still_allows_a_quiet_escape_along_the_diagonal():
+    from stockfish_bot.evidence import Event
+
+    board = chess.Board("7k/8/8/8/8/8/1p6/2K5 w - - 0 1")
+    assert board.is_valid() and board.is_check() and board.is_legal(chess.Move.from_uci("c1d2"))
+    belief = BeliefState(
+        color=chess.WHITE,
+        visible_fen="8/8/8/8/8/8/8/2K5 w - - 0 1",
+        legal_actions=("c1b1", "c1d2"),
+        events=(Event(False, checks=("CHECK_SHORT_DIAGONAL",)),),
+    )
+    assert fallback_ranked_actions(belief) == ("c1d2", "c1b1")
+
+
+def test_king_probe_cost_cannot_promote_a_major_piece_block():
+    from stockfish_bot.evidence import Event
+
+    # Only one sample allows Kxe2. On the others the checker is on e8,
+    # so a rook interposition is possible. Keep the tactical comparison.
+    near = "7k/8/8/8/5p2/8/R3r3/4K3 w - - 0 1"
+    far = "4r2k/8/8/8/5p2/8/R7/4K3 w - - 0 1"
+    assert all(chess.Board(fen).is_valid() and chess.Board(fen).is_check() for fen in (near, far))
+    assert chess.Board(far).is_legal(chess.Move.from_uci("a2e2"))
+    belief = BeliefState(
+        color=chess.WHITE,
+        visible_fen="8/8/8/8/8/8/R7/4K3 w - - 0 1",
+        legal_actions=("e1e2", "e1d1", "a2e2"),
+        events=(Event(False, checks=("CHECK_FILE",)),),
+        positions=(near,) + (far,) * 15,
+    )
+    order = ranked_actions(belief, config=StockfishConfig(random_seed=12), engine_factory=lambda _: FakeEngine({}))
+    assert order[0] == "e1e2"
