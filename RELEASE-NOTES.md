@@ -1,5 +1,15 @@
 # Release Notes
 
+## 1.7.0 — Short forced finishes against a lone king
+
+- When the referee evidence locates the last enemy king, prefer a mate
+  within three turns if every intervening king reply is unique and quiet.
+  Search only the offered first moves and retain the previous ordering
+  when there is no such line.
+- Reuse the small-ending and clock limits. The extra search needs no
+  engine startup. Stockfish analysis settings, dependencies and checkpoint
+  formats are unchanged. Use a fresh tuning state for this version.
+
 ## 1.6.0 — King escapes under rank and file checks
 
 - When only king moves escape check in the samples, account for how often

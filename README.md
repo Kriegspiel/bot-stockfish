@@ -96,7 +96,14 @@ any of the three rulesets can still finish.
    compare the worst referee replies. Avoid capture of the mating piece and
    stalemate. The approach draws on [progress through uncertainty](https://www.cs.unibo.it/cianca/wwwpages/chesssite/kriegspiel/progress.pdf)
    and [belief-state search in Kriegspiel](https://aima.cs.berkeley.edu/~russell/papers/ijcai05-krieg.pdf).
-   It is a bounded search with no guarantee of mate.
+   When the referee evidence identifies exactly one possible king square,
+   also look for mate in up to three of our turns. Require a single quiet
+   king reply after each move before mate, so the next position is known
+   even though the referee hides the destination. A single sampled position
+   is insufficient. This extra search uses the local chess rules and runs
+   only with at most four friendly pieces, at most 48 candidate moves and
+   at least ten seconds remaining when the clock is known. Other endings
+   retain the bounded progress search with no guarantee of mate.
 
 Stockfish analyzes at most four boards by default. On a board with more
 legal attempts than the configured MultiPV count, it can reserve 30% of

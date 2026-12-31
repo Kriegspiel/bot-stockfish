@@ -9,7 +9,7 @@ king move gives information without granting the opponent a reply.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 import chess
@@ -191,6 +191,33 @@ def _blind_pawn_try(belief: BeliefState, board: chess.Board, move: chess.Move) -
     )
 
 
+def _forced_mate(
+    board: chess.Board, moves: Iterable[chess.Move], turns: int
+) -> tuple[int, chess.Move] | None:
+    """Find a short mate with only one possible quiet reply at each step."""
+    best = None
+    for move in moves:
+        board.push(move)
+        if turns == 1 and not board.is_check():
+            board.pop()
+            continue
+        replies = board.generate_legal_moves()
+        reply = next(replies, None)
+        if reply is None and board.is_check():
+            board.pop()
+            return 1, move
+        if turns > 1 and reply and next(replies, None) is None and not board.is_capture(reply):
+            board.push(reply)
+            finish = _forced_mate(board, board.generate_legal_moves(), turns - 1)
+            board.pop()
+            if finish:
+                # Keep the first equally short line and look only for faster ones.
+                turns = finish[0]
+                best = turns + 1, move
+        board.pop()
+    return best
+
+
 def rank_lone_king(belief: BeliefState) -> tuple[str, ...] | None:
     """Order only the offered moves, or defer to ordinary search."""
     side = belief.material_summary.get("black" if belief.color else "white")
@@ -237,6 +264,16 @@ def rank_lone_king(belief: BeliefState) -> tuple[str, ...] | None:
     plan = []
     while moves:
         order = _rank(board, kings, moves, repeats, search)
+        if search and kings.bit_count() == 1:
+            # Only a unique square deduced from referee evidence makes a
+            # full board available. A singleton engine sample is insufficient.
+            exact = board.copy(stack=False)
+            exact.set_piece_at(chess.msb(kings), chess.Piece(chess.KING, not board.turn))
+            roots = (moves[u] for u in order if exact.is_legal(moves[u]))
+            if exact.is_valid() and (finish := _forced_mate(exact, roots, 3)):
+                first = finish[1].uci()
+                order.remove(first)
+                order.insert(0, first)
         move = moves.pop(order[0])
         refused = kings & _blocked(board, move)
         if not refused or refused == kings:
