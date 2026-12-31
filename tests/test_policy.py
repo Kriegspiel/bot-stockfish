@@ -383,8 +383,113 @@ def test_review_uses_first_supported_retry_and_caps_a_mating_loss():
         [(0, board, {anchor: 20})],
         ("a2b3", "e2e4", "d2d4"),
         outcomes,
-    )
+    ) == (True, 0)
     assert outcomes == [{"e2e4": (100, -450), "d2d4": (0, 0)}]
+
+
+@pytest.mark.parametrize(
+    "clock, samples, expected, times",
+    [
+        (1200, 4, "d3d2", [0.035] * 4 + [0.015] * 2),
+        (1200, 1, "d3d4", [0.035]),
+        (5, 4, "d3d4", [0.05] * 2),
+    ],
+)
+def test_review_spends_only_unused_slots_on_a_queen_capture(clock, samples, expected, times):
+    # The first four engine boards show a free knight. Only the wider
+    # tactical sample places a bishop on f6 that can recapture the queen.
+    safe = "4k3/7p/8/8/3n4/3Q4/8/2K4R w - - 0 1"
+    danger = "4k3/7p/5b2/8/3n4/3Q4/8/2K4R w - - 0 1"
+    another = "4k3/6p1/5b2/8/3n4/3Q4/8/2K4R w - - 0 1"
+    calls = []
+
+    class ReviewEngine(FakeEngine):
+        def analyse(self, board, limit, *, root_moves, multipv):
+            calls.append((limit.time, board.fen(), {m.uci() for m in root_moves}, multipv))
+            self.scores = {"d3d4": -650 if board.bishops else 0, "d3d2": -20, "h1h2": -35}
+            return super().analyse(board, limit, root_moves=root_moves, multipv=multipv)
+
+    belief = BeliefState(
+        color=chess.WHITE,
+        visible_fen="8/8/8/8/8/3Q4/8/2K4R w - - 0 1",
+        legal_actions=("d3d2", "d3d4", "h1h2"),
+        positions=(safe,) * 14 + (danger, another),
+        seconds_left=clock,
+    )
+    config = StockfishConfig(sample_count=samples, multipv=2, random_seed=8)
+    order = ranked_actions(belief, config=config, engine_factory=lambda _: ReviewEngine({}))
+    assert order[0] == expected
+    assert sorted(order) == sorted(belief.legal_actions)
+    assert [t for t, *_ in calls] == pytest.approx(times)
+    if expected == "d3d2":
+        assert all(fen == safe for _, fen, *_ in calls[:4])
+        checked = calls[-2][1]
+        assert checked in (danger, another)
+        assert calls[-2][1:] == (checked, {"d3d2", "h1h2"}, 1)
+        assert calls[-1][1:] == (checked, {"d3d2", "d3d4"}, 2)
+
+
+@pytest.mark.parametrize(
+    "fen",
+    [
+        "4k3/7p/8/8/3n4/3Q4/8/2K4R w - - 0 1",  # No recapture.
+        "4k3/7p/5b2/8/3n4/3Q4/8/2K4R w - - 0 1",  # Same position twice.
+        "5k2/7p/5b2/8/3n4/3Q4/8/2K2R2 w - - 0 1",  # Bishop pinned to its king.
+        "4k3/7p/5b2/8/3n4/2PQ4/8/2K4R w - - 0 1",  # Pawn guards d4.
+        "4k3/7p/5b2/8/3r4/3Q4/8/2K4R w - - 0 1",  # Rook as target.
+        "8/8/8/4k3/3n4/3Q4/8/2K4R w - - 0 1",  # Last enemy piece.
+    ],
+)
+def test_queen_review_requires_a_legal_unsupported_loss(fen):
+    from stockfish_bot.policy import _queen_risk
+
+    board = chess.Board(fen)
+    row = {"d3d4": (0, 0), "d3d2": (0, 0)}
+    assert board.is_valid() and all(board.is_legal(chess.Move.from_uci(u)) for u in row)
+    risky = chess.Board("4k3/7p/5b2/8/3n4/3Q4/8/2K4R w - - 0 1")
+    assert _queen_risk(None, chess.engine.Limit(depth=1), [risky, board], tuple(row), [row, row]) is None
+    assert board.fen() == fen and not board.move_stack
+
+
+@pytest.mark.parametrize(
+    "swing, complete, score",
+    [(None, False, None), (399, True, None), (400, True, -400), (900, True, -450), (900, False, None)],
+)
+def test_queen_review_requires_comparable_scores_on_the_same_board(swing, complete, score):
+    from stockfish_bot.policy import _queen_risk, _QueenRisk
+
+    class Comparison(FakeEngine):
+        def analyse(self, board, limit, *, root_moves, multipv):
+            if multipv == 1:
+                if swing is None:
+                    return []
+                return super().analyse(board, limit, root_moves=root_moves, multipv=1)
+            # The first search score is deliberately on a different scale.
+            self.scores = {"d3d2": -500, "d3d4": -500 - swing}
+            return super().analyse(board, limit, root_moves=root_moves, multipv=2 if complete else 1)
+
+    board = chess.Board("4k3/7p/5b2/8/3n4/3Q4/8/2K4R w - - 0 1")
+    row = {"d3d4": (0, 0), "d3d2": (0, 0)}
+    engine = Comparison({"d3d2": 900})
+    other = chess.Board("4k3/6p1/5b2/8/3n4/3Q4/8/2K4R w - - 0 1")
+    risk = _queen_risk(engine, chess.engine.Limit(depth=1), [board, other], ("a2a3", *row), [row, row])
+    assert risk == (_QueenRisk("d3d4", (0, 1), score) if score is not None else None)
+    assert not board.move_stack and not other.move_stack
+
+
+def test_queen_review_expires_when_a_refusal_eliminates_the_defender():
+    from stockfish_bot.policy import _attempt_plan, _QueenRisk
+
+    # Only the first board permits the pawn push. Its refusal leaves just
+    # one supporting position, so the extra loss no longer applies.
+    outcomes = [
+        {"d3d4": (200, 0), "a2a3": (0, 0)},
+        {"d3d4": (200, 0), "h1h2": (0, 0)},
+    ]
+    actions = ("d3d4", "a2a3", "h1h2")
+    assert _attempt_plan(actions, outcomes, {}, 65)[0] == "d3d4"
+    risk = _QueenRisk("d3d4", (0, 1), -450)
+    assert _attempt_plan(actions, outcomes, {}, 65, risk=risk) == ("a2a3", "d3d4", "h1h2")
 
 
 def test_fallback_prefers_a_king_flight_to_an_unconfirmed_major_block():
