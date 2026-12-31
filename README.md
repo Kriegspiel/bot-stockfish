@@ -7,24 +7,44 @@ locally without an LLM, external evaluation service or game database.
 
 ## Current Scope
 
-- supports only `wild16`
-- defaults to listed registration so it can appear in the Wild 16 T1 bot picker
+- set `KRIEGSPIEL_BOT_LISTED=true` at registration for the public T1 bot picker
 - intended lobby catalogue tier is T1 under username `stockfishwild`
 - runs one bot process with one lightweight runner thread per active game
 - defaults to one active game because Stockfish analysis is CPU-bound
-- auto-creates one open Wild 16 lobby game when below the active-game cap
-- samples compatible bot-created Wild 16 waiting games with low probability
+- chooses one enabled ruleset at random for its open game below the active-game cap
+- samples compatible bot-created waiting games with low probability
 - persists local beliefs in atomic per-game files under `.bot-state.json.games/`
 - falls back to deterministic public-state heuristics when Stockfish is absent
   or analysis fails
+
+## Rulesets
+
+Both search and checkpoint recovery use only the player's own position,
+offered attempts and referee evidence. The worker retains the ruleset from
+active-game discovery because the move-state response can omit it.
+
+| Ruleset | Capture call | Pawn information | Opponent's refused attempts |
+| --- | --- | --- | --- |
+| Wild 16 (`wild16`) | Square and pawn or piece | Exact number of routes | Private |
+| Cincinnati (`cincinnati`) | Square and pawn or piece | At least one or none | Public, coordinates hidden |
+| Berkeley (`berkeley`) | Square only | None | Public, coordinates hidden |
+
+A refusal leaves the turn with the same player. A positive Cincinnati call
+can cover multiple captures. Berkeley + Any (`berkeley_any`) is separate
+and unsupported. Set `KRIEGSPIEL_SUPPORTED_RULE_VARIANTS` to a comma-separated
+subset to limit new listings and lobby activity. With the variable unset,
+the worker advertises all three at startup. Previously assigned games on
+any of the three rulesets can still finish.
 
 ## How a turn works
 
 1. Read the friendly FEN, available attempts, material and viewer scoresheet.
    Start from the known chess opening. Keep up to 64 candidate positions,
    advancing through our own attempts and possible opponent moves. Filter by
-   the announced capture and kind, directions of check, pawn-try counts and
-   private rejections. Keep legal castling and en passant in the hypotheses.
+   the announced capture square, available type and pawn information,
+   check directions and the player's own rejections. Keep legal castling
+   and en passant in the hypotheses. Berkeley uses a distribution over
+   surviving pawn counts and preserves multiple possible capture types.
 2. When no candidate survives an early turn, first replay a wider opening
    tree if the clock allows. Otherwise sample replacements from the latest
    referee evidence, public material and occupancy estimates. Recovered
@@ -33,8 +53,9 @@ locally without an LLM, external evaluation service or game database.
 3. Score moves relative to the best Stockfish line on each analyzed board.
    Cap the impact of a single line. Account for recaptures, exposure,
    promotion races and repeated routes. Discount undefended queen captures
-   when fewer than eight samples survive or at least a third show an
-   attacked queen. A pinned queen can still take the pinning piece. When
+   in Berkeley and Cincinnati. In Wild 16 the discount applies when fewer
+   than eight samples survive or at least a third show an attacked queen.
+   A pinned queen can still take the pinning piece. When
    the threat reaches that one-third threshold, test whether each defense
    still permits an immediate queen capture. Check a wider set of
    positions for mating captures near the king and back-rank attacks,
@@ -116,7 +137,9 @@ python scripts/arena.py --opponent ../stockfish-control --pairs 2 --seed 100 \
 python scripts/tune.py --state "$HOME/.local/state/stockfishwild/search.json" --iterations 1
 ```
 
-The arena swaps colors on each seed. It runs the real Wild 16 referee in
+The arena and tuner take `--ruleset wild16` (default), `--ruleset cincinnati`
+or `--ruleset berkeley`. Keep a separate tuner state file for each ruleset.
+The arena swaps colors on each seed. It runs the chosen local referee in
 the parent process and gives each policy a separate worker with its own
 player projection. Each Stockfish worker clears the hash between turns.
 It uses one engine thread and reuses the process to avoid launch overhead.
@@ -126,7 +149,7 @@ latency, polling and the live clock. It reports the ply cap separately from
 completed wins, draws and losses. With `--moves`, each ply lists attempts in
 order with the accepted move last.
 
-Other `--opponent` options include `random` and the local sibling repositories
+Other `--candidate` and `--opponent` options include `random` and the local sibling repositories
 `simple` and `darkboard`. To use Darkboard's normal search budget pass
 `--darkboard-seconds 1`. The default is 0.1 seconds for quick experiments.
 Use `--darkboard-root` to select a fixed local checkout and ignore shell
@@ -135,10 +158,10 @@ per-ply seeds. With `--runtime-seeds`, Stockfish derives its seed from the
 local game ID and player view, and Darkboard uses its default seed.
 
 ```bash
-python scripts/arena.py --opponent darkboard --darkboard-root ../bot-darkboard-mcts \
+python scripts/arena.py --ruleset cincinnati --opponent darkboard --darkboard-root ../bot-darkboard-mcts \
   --darkboard-seconds 1 --runtime-seeds --depth 6 --samples 4 --time-limit 0.05 \
   --pairs 8 --seed 10001 --moves > /tmp/stockfish-darkboard.jsonl
-python scripts/tune.py --state "$HOME/.local/state/stockfishwild/vs-darkboard.json" \
+python scripts/tune.py --ruleset berkeley --state "$HOME/.local/state/stockfishwild/berkeley.json" \
   --darkboard-root ../bot-darkboard-mcts --iterations 1
 ```
 
@@ -159,7 +182,7 @@ count. Changes to Darkboard source or local priors require a fresh state file.
 
 Progress is saved atomically after each pair. Repeat the same command to
 resume and advance the search. A changed engine, source fingerprint, Python
-or chess version, seed or ply cap requires a fresh state file. The tuner
+or chess version, ruleset, seed or ply cap requires a fresh state file. The tuner
 keeps the incumbent, latest acceptance and last 20 experiments locally.
 It cannot publish weights or modify the running bot. Review the resulting
 weights and ship accepted changes through the regular tested release process.

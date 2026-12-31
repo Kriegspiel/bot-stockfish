@@ -1,6 +1,6 @@
-"""Local, color-paired Wild 16 matches. Only the referee sees the game object.
+"""Local, color-paired Kriegspiel matches. Only the referee sees the game object.
 
-Run with ks-game on PYTHONPATH. Each policy runs in a fresh interpreter so
+Install the optional arena extra. Each policy runs in a fresh interpreter so
 two checkouts with identical Python package names cannot share any modules.
 Output is JSON Lines, one record per game followed by the batch summary.
 """
@@ -24,23 +24,34 @@ import chess.engine
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE = ROOT.parent.parent if ROOT.parent.name == "_worktrees" else ROOT.parent
-CHECKS = {
+RULESETS = ("wild16", "cincinnati", "berkeley")
+SPECIAL_MESSAGES = {
     "CHECK_RANK": "Check on rank",
     "CHECK_FILE": "Check on file",
     "CHECK_LONG_DIAGONAL": "Check on long diagonal",
     "CHECK_SHORT_DIAGONAL": "Check on short diagonal",
     "CHECK_KNIGHT": "Check by knight",
     "CHECK_DOUBLE": "Double check",
+    "DRAW_TOOMANYREVERSIBLEMOVES": "Draw by too many reversible moves",
+    "DRAW_STALEMATE": "Draw by stalemate",
+    "DRAW_INSUFFICIENT": "Draw by insufficient material",
+    "CHECKMATE_WHITE_WINS": "Checkmate — White wins",
+    "CHECKMATE_BLACK_WINS": "Checkmate — Black wins",
 }
 
 
 class Referee:
-    """Project the API's Wild 16 scoresheet, including private rejections."""
+    """Project the API's per-player scoresheets and permitted referee calls."""
 
-    def __init__(self):
-        from kriegspiel.wild16 import Wild16Game
+    def __init__(self, ruleset="wild16"):
+        from kriegspiel import KriegspielGame
 
-        self.game = Wild16Game()
+        if ruleset not in RULESETS:
+            raise ValueError(f"Unsupported arena ruleset: {ruleset}")
+        self.game = KriegspielGame(ruleset=ruleset)
+        # Only accepted chess moves advance move_number and the ply cap.
+        # The API's ply_count also includes publicly visible rejections.
+        self.public_attempts = 0
         self.plies = 0
         self.turns = {"white": [], "black": []}
         self.logs = {"white": [], "black": []}
@@ -85,12 +96,12 @@ class Referee:
         return {
             "game_id": game_id,
             "state": "active",
-            "rule_variant": "wild16",
+            "rule_variant": self.game.ruleset_id,
             "your_color": side,
             "turn": side,
             "possible_actions": ["move"],
             "move_number": self.plies + 1,
-            "ply_count": self.plies,
+            "ply_count": self.public_attempts,
             "your_fen": f"{board.board_fen()} {side[0]} - - 0 1",
             "allowed_moves": sorted(m.chess_move.uci() for m in self.game.possible_to_ask),
             "material_summary": asdict(self.game.public_material_summary),
@@ -112,18 +123,31 @@ class Referee:
         square = chess.square_name(answer.capture_at_square) if answer.capture_at_square is not None else None
         captured = answer.captured_piece_announcement.name if answer.captured_piece_announcement else None
         tries = answer.next_turn_pawn_tries
+        has_capture = answer.next_turn_has_pawn_capture
+        public = self.game._ruleset.should_record_opponent_answer(move, answer)
+        if public:
+            self.public_attempts += 1
         if not answer.move_done:
-            self._record(side, self.plies + 1, "illegal_move", ["Illegal move"], uci)
+            for viewer in self.turns:
+                if public or viewer == side:
+                    self._record(viewer, self.plies + 1, "illegal_move", ["Illegal move"], uci)
         else:
             self.plies += 1
-            messages = [f"{captured.title()} captured at {square.upper()}" if square else "Move complete"]
-            if special in CHECKS:
-                messages.append(CHECKS[special])
-                messages.extend(CHECKS[name] for name in checks)
+            messages = ["Move complete"]
+            if square:
+                label = f"{captured.title()} captured" if captured else "Capture done"
+                messages = [f"{label} at {square.upper()}"]
+            if special in SPECIAL_MESSAGES:
+                messages.append(SPECIAL_MESSAGES[special])
+                messages.extend(SPECIAL_MESSAGES[name] for name in checks)
+            notice = None
+            if tries is not None:
+                notice = {0: "No pawn captures", 1: "1 pawn try"}.get(tries, f"{tries} pawn tries")
+            elif has_capture is not None:
+                notice = "Has pawn capture" if has_capture else "No pawn captures"
             for viewer in self.turns:
                 self._record(viewer, self.plies, "capture" if square else "move", messages, uci)
-                if tries is not None:
-                    notice = {0: "No pawn captures", 1: "1 pawn try"}.get(tries, f"{tries} pawn tries")
+                if notice:
                     self._record(viewer, self.plies + 1, "status", [notice])
         return {
             "move_done": answer.move_done,
@@ -133,7 +157,11 @@ class Referee:
             "capture_square": square,
             "captured_piece_announcement": captured,
             "next_turn_pawn_tries": tries,
+            "next_turn_has_pawn_capture": has_capture,
+            "next_turn_pawn_try_squares": None,
+            "en_passant_announced": None,
             "promotion_announced": None,
+            "dropped_piece_announcement": None,
             "turn": chess.COLOR_NAMES[self.game.turn],
             "game_over": self.game.game_over,
         }
@@ -206,7 +234,7 @@ def _worker(conn, source, args, weights):
         runtime_seeds = getattr(args, "runtime_seeds", False)
         while request := conn.recv():
             state, seed = request
-            if state["ply_count"] < 2:
+            if state.get("move_number", state["ply_count"] + 1) <= 2:
                 snapshot = None
             if source in ("random", "simple"):
                 rng = random.Random(seed)
@@ -283,8 +311,8 @@ def player(source, args, *, weights=None):
         raise RuntimeError(f"{source} exited with code {worker.exitcode}")
 
 
-def play(players, candidate_color, seed, max_plies, *, moves=False):
-    referee = Referee()
+def play(players, candidate_color, seed, max_plies, *, moves=False, ruleset="wild16"):
+    referee = Referee(ruleset)
     retries = Counter(candidate=0, opponent=0)
     elapsed = Counter(candidate=0.0, opponent=0.0)
     history = []
@@ -319,6 +347,7 @@ def play(players, candidate_color, seed, max_plies, *, moves=False):
             break
     return {
         "seed": seed,
+        "ruleset": ruleset,
         "candidate_color": candidate_color,
         "outcome": outcome,
         "reason": reason,
@@ -331,7 +360,8 @@ def play(players, candidate_color, seed, max_plies, *, moves=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--candidate", default=str(ROOT), help="candidate bot-stockfish checkout")
+    parser.add_argument("--ruleset", choices=RULESETS, default="wild16")
+    parser.add_argument("--candidate", default=str(ROOT), help="bot-stockfish checkout, random, simple, or darkboard")
     parser.add_argument("--opponent", default="random", help="bot-stockfish checkout, random, simple, or darkboard")
     parser.add_argument("--pairs", type=int, default=1)
     parser.add_argument("--seed", type=int, default=1)
@@ -359,7 +389,12 @@ def main():
         for seed in range(args.seed, args.seed + args.pairs):
             for color in ("white", "black"):
                 game = play(
-                    {"candidate": candidate, "opponent": opponent}, color, seed, args.max_plies, moves=args.moves
+                    {"candidate": candidate, "opponent": opponent},
+                    color,
+                    seed,
+                    args.max_plies,
+                    moves=args.moves,
+                    ruleset=args.ruleset,
                 )
                 print(json.dumps(game), flush=True)
                 outcomes[game["outcome"]] += 1

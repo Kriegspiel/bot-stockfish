@@ -5,10 +5,10 @@ from stockfish_bot import api
 VISIBLE_WHITE_OPENING = "8/8/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1"
 
 
-def test_supported_rule_variants_are_wild16_only(monkeypatch) -> None:
+def test_supported_rule_variants_respect_allowlist(monkeypatch) -> None:
     monkeypatch.setenv("KRIEGSPIEL_SUPPORTED_RULE_VARIANTS", "berkeley,wild16,crazykrieg")
 
-    assert api.supported_rule_variants() == ["wild16"]
+    assert api.supported_rule_variants() == ["berkeley", "wild16"]
 
 
 def test_maybe_play_game_retries_ranked_attempts_and_persists_belief(tmp_path, monkeypatch) -> None:
@@ -53,7 +53,7 @@ def test_maybe_play_game_retries_ranked_attempts_and_persists_belief(tmp_path, m
     assert snapshot["observed_referee_log_size"] == 2
 
 
-def test_open_bot_lobby_candidates_filter_to_wild16_bots(monkeypatch) -> None:
+def test_open_bot_lobby_candidates_filter_to_supported_bots(monkeypatch) -> None:
     monkeypatch.setenv("KRIEGSPIEL_BOT_USERNAME", "stockfishwild")
     games = [
         {"game_code": "WLD123", "created_by": "randobot", "rule_variant": "wild16"},
@@ -65,7 +65,7 @@ def test_open_bot_lobby_candidates_filter_to_wild16_bots(monkeypatch) -> None:
     def profile(username):
         return {"role": "bot" if username == "randobot" else "user"}
 
-    assert api.open_bot_lobby_candidates(games, profile_lookup=profile) == [games[0]]
+    assert api.open_bot_lobby_candidates(games, profile_lookup=profile) == games[:2]
 
 
 def test_profile_opts_in_to_human_spectator_choices(monkeypatch):
@@ -73,15 +73,16 @@ def test_profile_opts_in_to_human_spectator_choices(monkeypatch):
     path, body = api.sync_bot_profile()
     assert path == "/bots/profile"
     assert body["follow_human_spectators"] is True
+    assert body["supported_rule_variants"] == ["wild16", "cincinnati", "berkeley"]
 
 
 def test_public_spectators_retry_only_failed_games_after_starting_play() -> None:
     runners = {"g1": Mock(), "WLD123": Mock()}
-    scheduler = api.GameRunnerScheduler(poll_seconds=2, runner_factory=runners.__getitem__)
+    scheduler = api.GameRunnerScheduler(poll_seconds=2, runner_factory=lambda ref, **kw: runners[ref])
     games = [
         {"state": "active", "game_id": "g1", "rule_variant": "wild16"},
         {"state": "active", "game_code": "WLD123", "rule_variant": "wild16"},
-        {"state": "active", "game_id": "unsupported", "rule_variant": "berkeley"},
+        {"state": "active", "game_id": "unsupported", "rule_variant": "berkeley_any"},
         {"state": "waiting", "game_id": "waiting"},
         {"state": "completed", "game_id": "done"},
     ]
@@ -125,3 +126,21 @@ def test_retry_respects_the_projected_clock_and_terminal_result(monkeypatch):
     assert not api.maybe_play_game("clock")
     assert sleeps == [api.FAILED_MOVE_RETRY_DELAY_SECONDS]
     assert api.checkpoint_store().load_belief("clock")["observed_referee_log_size"] == 3
+
+
+def test_failed_profile_sync_retries_without_blocking_active_game_discovery():
+    import pytest
+
+    with (
+        patch.object(api, "maybe_sync_bot_profile", side_effect=[api.requests.Timeout(), True]) as sync,
+        patch.object(api, "get_json", return_value={"games": []}),
+        patch.object(api, "maybe_create_lobby_game"),
+        patch.object(api, "maybe_join_bot_lobby_game"),
+        patch.object(api, "prune_one_checkpoint"),
+        patch.object(api, "GameRunnerScheduler") as scheduler,
+        patch.object(api.time, "sleep", side_effect=[None, KeyboardInterrupt]),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        api.run_loop(2)
+    assert sync.call_count == 2
+    assert scheduler.return_value.reconcile.call_count == 2

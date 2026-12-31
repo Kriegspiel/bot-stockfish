@@ -22,12 +22,15 @@ def arena(monkeypatch):
     return arena
 
 
-def test_match_pairs_use_both_colors_and_separate_caps(arena, monkeypatch, capsys):
-    monkeypatch.setattr(sys, "argv", ["arena", "--pairs", "2", "--seed", "55"])
+@pytest.mark.parametrize("rules", [None, "cincinnati", "berkeley"])
+def test_match_pairs_use_both_colors_and_separate_caps(arena, monkeypatch, capsys, rules):
+    options = ["--ruleset", rules] if rules else []
+    monkeypatch.setattr(sys, "argv", ["arena", "--pairs", "2", "--seed", "55", *options])
     monkeypatch.setattr(arena, "player", lambda source, args: nullcontext(source))
     results = iter(("win", "loss", "draw", "capped"))
 
-    def fake_game(players, color, seed, max_plies, *, moves):
+    def fake_game(players, color, seed, max_plies, *, moves, ruleset):
+        assert ruleset == (rules or "wild16")
         return {"outcome": next(results), "seed": seed, "candidate_color": color}
 
     monkeypatch.setattr(arena, "play", fake_game)
@@ -40,6 +43,7 @@ def test_match_pairs_use_both_colors_and_separate_caps(arena, monkeypatch, capsy
         (56, "black"),
     ]
     assert summary["completed"] == 3
+    assert summary["config"]["ruleset"] == (rules or "wild16")
     assert summary["outcomes"] == {"win": 1, "loss": 1, "draw": 1, "capped": 1}
 
 
@@ -73,7 +77,88 @@ def test_wild16_projection_private_retry_and_public_capture(arena):
     assert white["referee_turns"][-2]["black"][-1]["messages"] == ["Move complete", "Check on file"]
 
 
-def test_match_counts_checkmate_on_last_ply(arena):
+@pytest.mark.parametrize("ruleset", ["cincinnati", "berkeley"])
+def test_public_retry_hides_coordinates_and_does_not_advance_turn(arena, ruleset):
+    pytest.importorskip("kriegspiel")
+    referee = arena.Referee(ruleset)
+    cincinnati = ruleset == "cincinnati"
+    initial = referee.state("local")
+    assert initial["rule_variant"] == ruleset
+    assert ("a2b3" in initial["allowed_moves"]) is not cincinnati
+    assert referee.attempt("e2e4")["next_turn_has_pawn_capture"] is (False if cincinnati else None)
+    assert referee.attempt("d7d5")["next_turn_has_pawn_capture"] is (True if cincinnati else None)
+    assert not referee.attempt("e4f5")["move_done"]
+    white = referee.state("local")
+    assert white["move_number"] == white["ply_count"] == 3
+    assert "e4f5" not in white["allowed_moves"]
+    assert white["referee_turns"][-1]["white"][-1]["move_uci"] == "e4f5"
+    assert referee.attempt("e4d5")["captured_piece_announcement"] == ("PAWN" if cincinnati else None)
+    black = referee.state("local")
+    assert black["ply_count"] == 4
+    assert referee.plies == 3
+    illegal, capture = black["referee_turns"][-1]["white"][-2:]
+    assert illegal["message"] == "Opponent move — Illegal move"
+    assert illegal["kind"] == "illegal_move"
+    assert illegal["move_uci"] is capture["move_uci"] is None
+    assert capture["messages"] == ["Pawn captured at D5" if cincinnati else "Capture done at D5"]
+    assert black["material_summary"]["black"] == {"pieces_remaining": 15, "pawns_captured": 1 if cincinnati else None}
+    assert "e4f5" not in json.dumps(black)
+    assert "e4d5" not in json.dumps(black)
+
+
+@pytest.mark.parametrize(
+    "ruleset, tries, has_capture, notice",
+    [
+        ("wild16", 2, None, "2 pawn tries"),
+        ("cincinnati", None, True, "Has pawn capture"),
+        ("berkeley", None, None, None),
+    ],
+)
+def test_pawn_notices_do_not_expose_hidden_counts(arena, ruleset, tries, has_capture, notice):
+    pytest.importorskip("kriegspiel")
+    referee = arena.Referee(ruleset)
+    for uci in ("e2e4", "d7d5", "d2d4", "e7e5"):
+        reply = referee.attempt(uci)
+    assert reply["next_turn_pawn_tries"] == tries
+    assert reply["next_turn_has_pawn_capture"] is has_capture
+    state = referee.state("local")
+    if notice:
+        assert state["referee_turns"][-1]["white"][0]["messages"] == [notice]
+    else:
+        assert "status" not in json.dumps(state["referee_turns"])
+
+
+@pytest.mark.parametrize("ruleset", ["wild16", "cincinnati", "berkeley"])
+def test_en_passant_attempt_announces_victim_square_only(arena, ruleset):
+    pytest.importorskip("kriegspiel")
+    referee = arena.Referee(ruleset)
+    for uci in ("e2e4", "a7a6", "e4e5", "d7d5"):
+        referee.attempt(uci)
+    state = referee.state("local")
+    assert state["your_fen"].split()[3] == "-"
+    assert {"e5d6", "e5f6"} <= set(state["allowed_moves"])
+    capture = referee.attempt("e5d6")
+    assert capture["capture_square"] == "d5"
+    assert capture["en_passant_announced"] is None
+    assert capture["captured_piece_announcement"] == (None if ruleset == "berkeley" else "PAWN")
+    assert "e5d6" not in json.dumps(referee.state("local"))
+
+
+@pytest.mark.parametrize("ruleset", ["cincinnati", "berkeley"])
+def test_capturing_a_knight_does_not_disclose_its_identity(arena, ruleset):
+    pytest.importorskip("kriegspiel")
+    referee = arena.Referee(ruleset)
+    for uci in ("e2e4", "g8f6", "e4e5", "a7a6"):
+        referee.attempt(uci)
+    reply = referee.attempt("e5f6")
+    assert reply["capture_square"] == "f6"
+    assert reply["captured_piece_announcement"] == ("PIECE" if ruleset == "cincinnati" else None)
+    capture = referee.state("local")["referee_turns"][-1]["white"][-1]
+    assert capture["messages"] == ["Piece captured at F6" if ruleset == "cincinnati" else "Capture done at F6"]
+
+
+@pytest.mark.parametrize("ruleset", ["wild16", "cincinnati", "berkeley"])
+def test_match_counts_checkmate_on_last_ply(arena, ruleset):
     pytest.importorskip("kriegspiel")
 
     class Player:
@@ -87,7 +172,8 @@ def test_match_counts_checkmate_on_last_ply(arena):
             return next(self.moves)
 
     players = {"candidate": Player(["e7e5", "d8h4"]), "opponent": Player(["f2f3", "g2g4"])}
-    game = arena.play(players, "black", 3, 4, moves=True)
+    game = arena.play(players, "black", 3, 4, moves=True, ruleset=ruleset)
+    assert game["ruleset"] == ruleset
     assert game["outcome"] == "win"
     assert game["reason"] == "CHECKMATE_BLACK_WINS"
     assert game["attempts_by_ply"] == [["f2f3"], ["e7e5"], ["g2g4"], ["d8h4"]]

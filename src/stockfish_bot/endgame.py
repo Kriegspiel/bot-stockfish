@@ -1,4 +1,4 @@
-"""Wild 16 conversion when only the enemy king remains.
+"""Kriegspiel conversion when only the enemy king remains.
 
 Use a bitboard of possible king locations, independent of the sampled boards.
 Following Ciancarini and Favini's progress search, evaluate the least favorable
@@ -85,6 +85,8 @@ def _positions(belief: BeliefState, board: chess.Board) -> tuple[int, Counter[st
             before.set_piece_at(move.from_square, chess.Piece(chess.PAWN, board.turn) if move.promotion else piece)
             if before.occupied == board.occupied and before.board_fen() == current:
                 repeats[event.uci] += 1
+        if not event.move_done and _blind_pawn_try(belief, before, move):
+            continue
         if not before.is_pseudo_legal(move):
             break
         replies.append((cursor, event, _blocked(before, move)))
@@ -181,6 +183,14 @@ def _evaluate(board: chess.Board, kings: int, move: chess.Move) -> _Result:
     return worst
 
 
+def _blind_pawn_try(belief: BeliefState, board: chess.Board, move: chess.Move) -> bool:
+    return (
+        belief.ruleset == "berkeley"
+        and board.piece_type_at(move.from_square) == chess.PAWN
+        and bool(chess.BB_PAWN_ATTACKS[belief.color][move.from_square] & chess.BB_SQUARES[move.to_square])
+    )
+
+
 def rank_lone_king(belief: BeliefState) -> tuple[str, ...] | None:
     """Order only the offered moves, or defer to ordinary search."""
     side = belief.material_summary.get("black" if belief.color else "white")
@@ -202,11 +212,20 @@ def rank_lone_king(belief: BeliefState) -> tuple[str, ...] | None:
     if not kings:
         return None
     moves = {}
+    deferred = []
     for uci in actions:
         move = parse_move(uci)
+        # Berkeley still offers diagonal attempts when only the king remains.
+        # They can never succeed, and carry no information about the king.
+        if move and _blind_pawn_try(belief, board, move):
+            deferred.append(uci)
+            continue
         if not move or not board.is_pseudo_legal(move) or board.is_castling(move):
             return None
         moves[uci] = move
+
+    if not moves:
+        return None
 
     # The runner consumes one ordered list. Each subsequent attempt is needed
     # only if every previous one failed, which narrows the possible kings.
@@ -221,11 +240,11 @@ def rank_lone_king(belief: BeliefState) -> tuple[str, ...] | None:
         move = moves.pop(order[0])
         refused = kings & _blocked(board, move)
         if not refused or refused == kings:
-            return tuple(plan + order)
+            return tuple(plan + order + deferred)
         plan.append(order[0])
         kings = refused
         search = False
-    return tuple(plan)
+    return tuple(plan + deferred)
 
 
 def _rank(

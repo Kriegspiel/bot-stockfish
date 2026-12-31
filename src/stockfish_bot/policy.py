@@ -1,4 +1,4 @@
-"""Move ranking for the Stockfish Wild 16 bot."""
+"""Move ranking for the Stockfish Kriegspiel bot."""
 
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ PIECE_VALUES = {
 
 @dataclass(frozen=True)
 class Weights:
-    """Wild 16 root terms varied by offline paired matches."""
+    """Kriegspiel root terms varied by offline paired matches."""
 
     capture: float = 0.65
     exposure: float = 0.8
@@ -157,7 +157,9 @@ def ranked_actions_with_engine(
         threatened = [0] * len(boards)
     # Sparse pools and positions where the queen is already under
     # pressure make a supposedly free exchange particularly unreliable.
-    cautious = len(boards) < 8 or any(threatened)
+    # In the two public-retry variants a small set of sampled defenders
+    # is a poor reason to risk an unsupported queen on a disclosed square.
+    cautious = belief.ruleset != "wild16" or len(boards) < 8 or any(threatened)
     for i, board in enumerate(boards):
         legal = [move for move in board.generate_legal_moves() if move in moves]
         if not legal:
@@ -363,14 +365,19 @@ def _route_bonuses(
     rejected = {m.uci()[:4] for m in rejected_moves(belief)}
     remaining, pawns = opponent_material_counts(opponent=not belief.color, material_summary=belief.material_summary)
     mobility = {}
+    only_pawns = belief.ruleset != "berkeley" and pawns == remaining - 1
     if (
         2 <= remaining <= 5
-        and pawns == remaining - 1
+        and (only_pawns or (belief.ruleset != "wild16" and remaining <= 3))
         and visible.occupied.bit_count() > remaining
         and (visible.rooks or visible.queens)
         and not visible.occupied_co[not belief.color]
     ):
         mobility = king_mobility_scores(visible, moves)
+        if not only_pawns:
+            # A last piece can be pinned to its king. Penalize possible
+            # stalemates less when the piece might still have a move.
+            mobility = {uci: score * 0.5 for uci, score in mobility.items()}
     king = visible.king(belief.color)
     shelter = 0
     if king is not None and chess.BB_SQUARES[king] & chess.BB_BACKRANKS and remaining >= 2:
@@ -402,7 +409,14 @@ def _route_bonuses(
             score += 0.55 * PIECE_VALUES[move.promotion]
         if piece == chess.PAWN:
             if move.from_square % 8 != move.to_square % 8:
-                score += 190 if opponent and opponent.pawn_tries else 110
+                if opponent and opponent.pawn_capture_available:
+                    score += 190
+                elif belief.ruleset == "berkeley":
+                    # A successful diagonal is already rewarded as a capture
+                    # by every supporting hypothesis. There is no referee hint.
+                    score -= 40
+                else:
+                    score += 110
             elif chess.BB_SQUARES[move.from_square] & shelter:
                 score += 135 if move.from_square % 8 in (0, 7) else 75
             rank = chess.square_rank(move.to_square)
@@ -526,7 +540,12 @@ def _fallback_score(
         if move.promotion:
             score += PIECE_VALUES.get(move.promotion, 0.0)
         if piece.piece_type == chess.PAWN and chess.square_file(move.from_square) != chess.square_file(move.to_square):
-            score += 90.0
+            # When the pool is depleted or the clock is short, spend a
+            # Berkeley retry on a known recapture before any blind probes.
+            if belief.ruleset == "berkeley" and latest_capture != move.to_square:
+                score -= 60.0
+            else:
+                score += 90.0
         if latest_capture is not None and move.to_square == latest_capture:
             score += 260.0
     score += _centrality(move.to_square) * 4.0

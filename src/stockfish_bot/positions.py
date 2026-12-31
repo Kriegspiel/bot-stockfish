@@ -53,6 +53,8 @@ def _matches_calls(board: chess.Board, event: Event) -> bool:
                 return False
         elif sorted(check_direction(s, king) for s in chess.scan_forward(checkers)) != sorted(event.checks):
             return False
+    if event.has_pawn_capture is not None:
+        return any(board.generate_legal_captures(board.pawns)) == event.has_pawn_capture
     return event.pawn_tries is None or pawn_tries(board) == event.pawn_tries
 
 
@@ -268,7 +270,7 @@ def _recover(
     required = []
     if last and last.capture_square is not None:
         required.append(chess.BB_SQUARES[last.capture_square])
-    if last and last.pawn_tries and not any(target & pawn_targets for target in required):
+    if last and last.pawn_capture_available and not any(target & pawn_targets for target in required):
         required.append(pawn_targets)
 
     # A promotion isn't announced. A file, rank or knight check can prove
@@ -301,6 +303,10 @@ def _recover(
         board = visible.copy(stack=False)
         donor = rng.choice(prior) if prior else None
         npawns = min(pawns, donor.pieces_mask(chess.PAWN, enemy).bit_count()) if donor else pawns
+        if belief.ruleset == "berkeley" and (donor is None or rng.random() < 0.5):
+            # Sample a plausible inventory without replacement when the referee
+            # gives no capture types. Preserve donors on the other repairs.
+            npawns = min(pawns, sum(rng.sample([1] * 8 + [0] * 7, remaining - 1)))
         count = remaining - 1 - npawns
         inventory = (
             [donor.piece_type_at(s) for s in chess.scan_forward(donor.occupied_co[enemy] & ~donor.kings & ~donor.pawns)]

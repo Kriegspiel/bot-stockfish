@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bot-stockfish"
-version = "1.1.0"
-description = "Stockfish-backed Wild 16 Kriegspiel bot"
+version = "1.2.0"
+description = "Stockfish-backed Kriegspiel bot for Wild 16, Cincinnati and Berkeley"
 readme = "README.md"
 requires-python = ">=3.15"
 license = "MIT"
@@ -21,6 +21,7 @@ stockfish-bot = "stockfish_bot.api:main"
 [project.optional-dependencies]
 arena = ["kriegspiel==1.8.5"]
 dev = [
+    "kriegspiel==1.8.5",
     "pytest>=8.0",
 ]
 

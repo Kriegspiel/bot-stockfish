@@ -1,5 +1,18 @@
 # Release Notes
 
+## 1.2.0 — Cincinnati and Berkeley
+
+- Add both rulesets alongside Wild 16 for profile sync, lobby play, concurrent
+  runners, checkpoint recovery, local paired matches and offline tuning.
+- Filter legal board hypotheses using Cincinnati's yes/no pawn signal. Keep
+  multiple material compositions after anonymous Berkeley captures. Preserve
+  the turn on public refusals and ignore hidden opponent routes.
+- Limit speculative Berkeley pawn tries and retain the lone-king mating
+  search when the referee still offers blind diagonals. Account for a last
+  enemy piece that might be pinned and an unsupported queen on a capture square.
+- Use a separate tuning file per variant. The default arena and tuner
+  ruleset remains Wild 16. No new runtime dependencies are required.
+
 ## 1.1.0 — Hidden defenders and back-rank safety
 
 - Account for unseen defenders when a queen captures without support. Give
