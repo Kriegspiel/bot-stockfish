@@ -708,12 +708,27 @@ def _feasible_first(belief: BeliefState, board: chess.Board, order: Sequence[str
     """Keep impossible retries behind every possible reply, even after sample depletion."""
     last = latest_move(belief)
     checks = last.checks if last and not last.ours else ()
+    capture = last.capture_square if last and not last.ours else None
+
+    def blocked_push(move: chess.Move) -> bool:
+        # The capturer occupies the announced square. After en passant
+        # it occupies the square just behind it, still blocking the push.
+        return (
+            capture is not None
+            and move.from_square % 8 == move.to_square % 8
+            and board.piece_type_at(move.from_square) == chess.PAWN
+            and (
+                move.to_square == capture
+                or bool(chess.between(move.from_square, move.to_square) & chess.BB_SQUARES[capture])
+            )
+        )
+
     king = board.king(belief.color)
     if checks and king is not None:
 
         def evasion(uci: str) -> bool:
             move = parse_move(uci)
-            if not move:
+            if not move or blocked_push(move):
                 return False
             if move.from_square == king:
                 return not board.is_castling(move)
@@ -744,6 +759,9 @@ def _feasible_first(belief: BeliefState, board: chess.Board, order: Sequence[str
     possible, deferred = [], []
     for uci in order:
         move = parse_move(uci)
+        if move and blocked_push(move):
+            deferred.append(uci)
+            continue
         if move and board.piece_type_at(move.from_square) in (chess.BISHOP, chess.ROOK, chess.QUEEN):
             targets = refused.get(move.from_square, 0)
             if targets & chess.between(move.from_square, move.to_square):

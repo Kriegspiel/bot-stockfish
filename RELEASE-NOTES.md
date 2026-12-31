@@ -1,5 +1,14 @@
 # Release Notes
 
+## 1.7.1 — Skip impossible pawn recaptures
+
+- Defer straight pawn pushes onto or through the square of the latest
+  enemy capture. A push cannot recapture or block check there. Keep
+  diagonal captures available and preserve the full list of offered moves.
+- Apply the same rule after Stockfish analysis and in the fallback, including
+  on short clocks. Search limits, dependencies and checkpoints are unchanged.
+  Use a fresh tuning state for this version.
+
 ## 1.7.0 — Short forced finishes against a lone king
 
 - When the referee evidence locates the last enemy king, prefer a mate
