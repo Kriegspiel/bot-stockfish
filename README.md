@@ -78,6 +78,19 @@ any of the three rulesets can still finish.
    rook), use the worse of this loss and the engine average while both
    boards remain possible. The usual 450-centipawn cap still applies.
 
+   When that Wild 16 review does not apply and the latest move announced
+   neither check nor capture, consider the first planned rook or queen
+   move. If just one scored board permits it and predicts a rook or queen
+   capture, look for two distinct positions where the move instead lands
+   on an empty square. On one of those boards the opponent must be able
+   to take the arriving piece. Use that board for the same Stockfish
+   comparison and apply the same limits while both positions survive.
+   Keep the original ranking if the replacement would fail on any
+   sampled board that allowed the original move. In particular, a move
+   beyond the disputed square would fail if the target were there.
+   A pawn capture call in Cincinnati only says a pawn can capture
+   somewhere. It does not confirm a target for a rook or queen.
+
    When an enemy pawn one move from promotion gives check or follows
    the recent capture route, test each legal defense against immediate
    queen promotions on those samples. Account for captures, counterchecks
@@ -127,8 +140,8 @@ the board's budget for a second search. If the first planned attempt that
 would succeed there has no reported score, Stockfish compares it directly
 with that board's best move. A larger measured loss can change the plan
 once. When two planned roots already have scores, the two unused review
-slots can instead check one exposed queen capture, including on a board
-outside the initial engine sample. The review requires MultiPV of at least
+slots can instead check one risky capture, including on a board outside
+the initial engine sample. The review requires MultiPV of at least
 two and a per-board budget of at least 20 ms or a fixed-depth search.
 Below ten seconds on the clock, Stockfish uses one pass.
 

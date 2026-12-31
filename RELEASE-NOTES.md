@@ -1,5 +1,21 @@
 # Release Notes
 
+## 1.9.0 — Review speculative captures of rooks and queens
+
+- If the only scored board that permits a planned rook or queen move
+  predicts a major capture, check whether the target could be empty.
+  Require two distinct positions with an empty target and a legal reply
+  taking the arriving piece on at least one of them. Compare the move
+  with a Stockfish alternative on that board. A loss of at least 400
+  centipawns can lower its ranking while both positions remain possible.
+  The replacement must be legal on every sampled board where the
+  original move was legal.
+- Keep the existing Wild 16 queen review first. Skip the new comparison
+  after an announced check or capture, below ten seconds or without
+  two unused review slots. The time limit, fallback, dependencies,
+  settings and checkpoint format are unchanged. Use a fresh tuning
+  state for this version.
+
 ## 1.8.0 — Check exposed queen captures with Stockfish
 
 - In Wild 16, when the usual queen discount is inactive, look for two

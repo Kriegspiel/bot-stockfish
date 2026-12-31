@@ -243,10 +243,18 @@ def ranked_actions_with_engine(
         # Check just one risky capture, possibly outside the UCI sample.
         # The two searches must fit in unused review slots.
         risk = None
-        if not cautious and spare >= 2 and visible.queens:
+        queen_review = not cautious and bool(visible.queens)
+        if spare >= 2 and queen_review:
             risk = _queen_risk(engine, second, outcome_boards, plan, outcomes)
+        elif spare >= 2 and not (last and (last.checks or last.capture_square is not None)):
+            risk = _speculative_capture_risk(engine, second, outcome_boards, plan[0], outcomes)
         if changed or risk:
             plan = _attempt_plan(fallback, outcomes, bonuses, config.weights.retry, probes=probes, risk=risk)
+            # A different move cannot resolve an uncertain target if it
+            # relies on the square being empty. Require the replacement
+            # to work wherever the original speculative move was legal.
+            if risk and not queen_review and any(risk.uci in row and plan[0] not in row for row in outcomes):
+                plan = _attempt_plan(fallback, outcomes, bonuses, config.weights.retry, probes=probes)
     return _feasible_first(belief, visible, plan)
 
 
@@ -464,7 +472,7 @@ def _review_plan(
 
 
 @dataclass(frozen=True)
-class _QueenRisk:
+class _CaptureRisk:
     uci: str
     positions: tuple[int, int]
     score: float
@@ -476,7 +484,7 @@ def _queen_risk(
     boards: Sequence[chess.Board],
     plan: Sequence[str],
     outcomes: list[dict[str, tuple[float, float | None]]],
-) -> _QueenRisk | None:
+) -> _CaptureRisk | None:
     """Test a queen capture when two positions allow an immediate recapture."""
     first = {}
     for index, (board, row) in enumerate(zip(boards, outcomes)):
@@ -502,20 +510,63 @@ def _queen_risk(
         prior = first.setdefault(uci, index)
         if prior == index or board.board_fen() == boards[prior].board_fen():
             continue
-        board, row = boards[prior], outcomes[prior]
-        # Find an alternative on this board. A good move from a different
-        # hypothesis can itself lose the queen here.
-        alternatives = [chess.Move.from_uci(u) for u in row if u != uci]
-        best = _sample_scores(board=board, root_moves=alternatives, engine=engine, limit=limit, multipv=1)
-        if not best:
-            return None
-        anchor = max(best, key=best.get)
-        pair = _sample_scores(board=board, root_moves=[anchor, move], engine=engine, limit=limit, multipv=2)
-        if move in pair and anchor in pair:
-            swing = pair[move] - pair[anchor]
-            if swing <= PIECE_VALUES[chess.ROOK] - PIECE_VALUES[chess.QUEEN]:
-                return _QueenRisk(uci, (prior, index), max(-450.0, swing))
+        return _compare_capture(engine, limit, boards[prior], outcomes[prior], uci, (prior, index))
+    return None
+
+
+def _speculative_capture_risk(
+    engine: Any,
+    limit: chess.engine.Limit,
+    boards: Sequence[chess.Board],
+    uci: str,
+    outcomes: list[dict[str, tuple[float, float | None]]],
+) -> _CaptureRisk | None:
+    """Check a major-piece raid that only one engine board permits."""
+    move = chess.Move.from_uci(uci)
+    majors = (chess.ROOK, chess.QUEEN)
+    if boards[0].piece_type_at(move.from_square) not in majors:
         return None
+    searched = [b for b, row in zip(boards, outcomes) if uci in row and row[uci][1] is not None]
+    if len(searched) != 1 or searched[0].piece_type_at(move.to_square) not in majors:
+        return None
+
+    # A lucky sample can make a long route look like a free major piece.
+    # Require two distinct empty landings and a legal reply taking us.
+    quiet = [i for i, row in enumerate(outcomes) if uci in row and not boards[i].is_capture(move)]
+    for i in quiet:
+        board = boards[i]
+        if len(outcomes[i]) < 2:
+            continue
+        board.push(move)
+        attacked = any(board.generate_legal_captures(to_mask=chess.BB_SQUARES[move.to_square]))
+        board.pop()
+        if attacked:
+            for j in quiet:
+                if board.board_fen() != boards[j].board_fen():
+                    return _compare_capture(engine, limit, board, outcomes[i], uci, (i, j))
+    return None
+
+
+def _compare_capture(
+    engine: Any,
+    limit: chess.engine.Limit,
+    board: chess.Board,
+    row: Mapping[str, tuple[float, float | None]],
+    uci: str,
+    positions: tuple[int, int],
+) -> _CaptureRisk | None:
+    """Find and compare a legal alternative on the same board."""
+    move = chess.Move.from_uci(uci)
+    alternatives = [chess.Move.from_uci(u) for u in row if u != uci]
+    best = _sample_scores(board=board, root_moves=alternatives, engine=engine, limit=limit, multipv=1)
+    if not best:
+        return None
+    anchor = max(best, key=best.get)
+    pair = _sample_scores(board=board, root_moves=[anchor, move], engine=engine, limit=limit, multipv=2)
+    if move in pair and anchor in pair:
+        swing = pair[move] - pair[anchor]
+        if swing <= PIECE_VALUES[chess.ROOK] - PIECE_VALUES[chess.QUEEN]:
+            return _CaptureRisk(uci, positions, max(-450.0, swing))
     return None
 
 
@@ -709,7 +760,7 @@ def _attempt_plan(
     retry: float,
     *,
     probes: Collection[str] = (),
-    risk: _QueenRisk | None = None,
+    risk: _CaptureRisk | None = None,
 ) -> tuple[str, ...]:
     """After a private rejection only boards on which that move failed remain."""
     remaining = list(fallback)
@@ -726,8 +777,7 @@ def _attempt_plan(
         tactical = sum(t for t, _ in accepted) / len(accepted)
         analysed = [s for _, s in accepted if s is not None]
         engine = sum(analysed) / len(analysed) if analysed else -80
-        # A disclosed capture makes this reply easy to find. Use its
-        # measured loss only while both positions survive prior refusals.
+        # Use the measured loss only while both positions survive prior refusals.
         if risk and uci == risk.uci and all(any(row is w for row in outcomes) for w in witnesses):
             engine = min(engine, risk.score)
         retry_cost = retry * (1 - len(accepted) / len(outcomes))
