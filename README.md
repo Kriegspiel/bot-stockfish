@@ -67,6 +67,17 @@ any of the three rulesets can still finish.
    Stockfish samples to consider a blockade or a capture on the predicted
    promotion square.
 
+   In Wild 16, when the ordinary queen discount is inactive, check for
+   a planned queen capture of a pawn, knight or bishop that would reveal
+   the queen's square. Require two distinct positions in the tactical
+   sample where the first legal attempt is that capture, the queen has no
+   support and the opponent can legally take it. Skip pinned queens and
+   captures of the last enemy piece. On the first such board, ask Stockfish
+   for an alternative, then compare both moves directly. If the capture
+   scores at least 400 centipawns worse (the value gap between queen and
+   rook), use the worse of this loss and the engine average while both
+   boards remain possible. The usual 450-centipawn cap still applies.
+
    When an enemy pawn one move from promotion gives check or follows
    the recent capture route, test each legal defense against immediate
    queen promotions on those samples. Account for captures, counterchecks
@@ -110,14 +121,16 @@ any of the three rulesets can still finish.
    at least ten seconds remaining when the clock is known. Other endings
    retain the bounded progress search with no guarantee of mate.
 
-Stockfish analyzes at most four boards by default. On a board with more
+The first Stockfish pass covers up to four boards by default. On a board with more
 legal attempts than the configured MultiPV count, it can reserve 30% of
 the board's budget for a second search. If the first planned attempt that
 would succeed there has no reported score, Stockfish compares it directly
 with that board's best move. A larger measured loss can change the plan
-once. This requires MultiPV of at least two and a per-board budget of at
-least 20 ms or a fixed-depth search. Below ten seconds on the clock,
-Stockfish uses one pass.
+once. When two planned roots already have scores, the two unused review
+slots can instead check one exposed queen capture, including on a board
+outside the initial engine sample. The review requires MultiPV of at least
+two and a per-board budget of at least 20 ms or a fixed-depth search.
+Below ten seconds on the clock, Stockfish uses one pass.
 
 When the API supplies a clock, the smaller of the player's time and the
 opening deadline limits search.

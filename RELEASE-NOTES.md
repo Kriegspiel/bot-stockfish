@@ -1,5 +1,19 @@
 # Release Notes
 
+## 1.8.0 — Check exposed queen captures with Stockfish
+
+- In Wild 16, when the usual queen discount is inactive, look for two
+  possible boards where an unguarded queen could take a pawn or minor
+  piece and immediately be taken. Account for earlier refusals in the
+  attempt plan. Compare the capture with a Stockfish alternative on the
+  same board. A loss of at least 400 centipawns affects the ranking only
+  while both supporting positions survive.
+- Use two unused review slots for this comparison and keep the normal
+  search time limit. Skip it below ten seconds, in small or threatened
+  pools and against the last enemy piece. The fallback, dependencies,
+  configuration and checkpoint format are unchanged. Use a fresh tuning
+  state for this version.
+
 ## 1.7.2 — Promotion ties against a lone king
 
 - When safe promotions on the same route tie on the worst referee reply,
