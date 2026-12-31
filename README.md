@@ -96,7 +96,10 @@ any of the three rulesets can still finish.
    along refused slider routes. All attempts come from the API list.
 4. With a rook or queen against a lone king, track possible king squares and
    compare the worst referee replies. Avoid capture of the mating piece and
-   stalemate. The approach draws on [progress through uncertainty](https://www.cs.unibo.it/cianca/wwwpages/chesssite/kriegspiel/progress.pdf)
+   stalemate. When safe promotions on the same square have the same
+   worst-reply score, prefer the stronger piece. A rook or minor piece
+   can still win the comparison by avoiding stalemate or narrowing the
+   king's escape routes. The approach draws on [progress through uncertainty](https://www.cs.unibo.it/cianca/wwwpages/chesssite/kriegspiel/progress.pdf)
    and [belief-state search in Kriegspiel](https://aima.cs.berkeley.edu/~russell/papers/ijcai05-krieg.pdf).
    When the referee evidence identifies exactly one possible king square,
    also look for mate in up to three of our turns. Require a single quiet

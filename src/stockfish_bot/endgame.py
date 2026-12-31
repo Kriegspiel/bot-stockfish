@@ -299,9 +299,20 @@ def _rank(
             result.risk = 1
         ratings[uci] = result
 
-    def score(uci: str) -> tuple[int, float, int, int, str]:
+    def score(uci: str) -> tuple[int, float, int, int, str, int, str]:
         result = ratings[uci]
-        return result.risk, result.cost, repeats[uci] if result.risk else 0, result.support_distance, uci
+        # A promotion suffix sorts bishops first. On the same safe route,
+        # prefer the stronger piece only after comparing worst replies.
+        promotion = 0 if result.risk else moves[uci].promotion or 0
+        return (
+            result.risk,
+            result.cost,
+            repeats[uci] if result.risk else 0,
+            result.support_distance,
+            uci[:4],
+            -promotion,
+            uci,
+        )
 
     order = sorted(moves, key=score)
     if not search:

@@ -1,5 +1,14 @@
 # Release Notes
 
+## 1.7.2 — Promotion ties against a lone king
+
+- When safe promotions on the same route tie on the worst referee reply,
+  prefer the stronger piece. Previously the order of UCI suffixes could
+  favor a bishop or knight. Keep underpromotions that avoid stalemate or
+  leave the king fewer escapes.
+- Search limits, dependencies, settings and checkpoint formats are
+  unchanged. Use a fresh tuning state for this version.
+
 ## 1.7.1 — Skip impossible pawn recaptures
 
 - Defer straight pawn pushes onto or through the square of the latest
