@@ -36,6 +36,8 @@ BOT_JOIN_COOLDOWN_SECONDS = 60
 FAILED_MOVE_RETRY_DELAY_SECONDS = 1
 DEFAULT_ACTIVE_GAME_DISCOVERY_LIMIT = 100
 SUPPORTED_RULE_VARIANTS = SUPPORTED_RULESETS
+LEGACY_DESCRIPTION = "Experimental Stockfish-backed Wild 16 bot using public-state board hypotheses."
+DEFAULT_DESCRIPTION = "Local Stockfish search over hidden-board hypotheses for Wild 16, Cincinnati and Berkeley."
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
 
 logging.basicConfig(level=getattr(logging, LOG_LEVEL, logging.INFO), format="%(levelname)s %(message)s")
@@ -165,6 +167,12 @@ def supported_rule_variants() -> list[str]:
     return variants or [WILD16_RULESET]
 
 
+def bot_description() -> str:
+    # Older installations copied the Wild 16 template into their .env.
+    description = os.environ.get("KRIEGSPIEL_BOT_DESCRIPTION", DEFAULT_DESCRIPTION)
+    return DEFAULT_DESCRIPTION if description == LEGACY_DESCRIPTION else description
+
+
 def register_bot() -> None:
     response = requests.post(
         f"{base_url()}/auth/bots/register",
@@ -172,10 +180,7 @@ def register_bot() -> None:
             "username": os.environ.get("KRIEGSPIEL_BOT_USERNAME", "stockfishwild"),
             "display_name": os.environ.get("KRIEGSPIEL_BOT_DISPLAY_NAME", "Stockfish Wild 16"),
             "owner_email": os.environ["KRIEGSPIEL_BOT_OWNER_EMAIL"],
-            "description": os.environ.get(
-                "KRIEGSPIEL_BOT_DESCRIPTION",
-                "Local Stockfish search over hidden-board hypotheses for Wild 16, Cincinnati and Berkeley.",
-            ),
+            "description": bot_description(),
             "listed": bool_env("KRIEGSPIEL_BOT_LISTED", False),
             "supported_rule_variants": supported_rule_variants(),
         },
@@ -193,10 +198,7 @@ def sync_bot_profile() -> dict[str, Any]:
         {
             "follow_human_spectators": True,
             "display_name": os.environ.get("KRIEGSPIEL_BOT_DISPLAY_NAME", "Stockfish Wild 16"),
-            "description": os.environ.get(
-                "KRIEGSPIEL_BOT_DESCRIPTION",
-                "Local Stockfish search over hidden-board hypotheses for Wild 16, Cincinnati and Berkeley.",
-            ),
+            "description": bot_description(),
             "supported_rule_variants": supported_rule_variants(),
         },
     )

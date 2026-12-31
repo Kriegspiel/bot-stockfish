@@ -1,5 +1,11 @@
 # Release Notes
 
+## 1.2.1 — Lobby description
+
+Show all three rulesets when an older installation still supplies the
+original Wild 16 description from its environment file. Keep custom
+descriptions unchanged. The search and tuning weights are unchanged.
+
 ## 1.2.0 — Cincinnati and Berkeley
 
 - Add both rulesets alongside Wild 16 for profile sync, lobby play, concurrent

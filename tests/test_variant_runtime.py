@@ -63,3 +63,16 @@ def test_lobby_creation_and_bot_joins_share_the_advertised_variants(monkeypatch)
     assert api.open_bot_lobby_candidates(games, profile_lookup=profile) == [games[2]]
     monkeypatch.setenv("KRIEGSPIEL_SUPPORTED_RULE_VARIANTS", "berkeley_any")
     assert api.supported_rule_variants() == ["wild16"]
+
+
+def test_migrate_only_the_old_default_description(monkeypatch):
+    monkeypatch.setenv("KRIEGSPIEL_BOT_DESCRIPTION", api.LEGACY_DESCRIPTION)
+    assert api.bot_description() == api.DEFAULT_DESCRIPTION
+    monkeypatch.setenv("KRIEGSPIEL_BOT_DESCRIPTION", "My own profile")
+    assert api.bot_description() == "My own profile"
+    monkeypatch.delenv("KRIEGSPIEL_BOT_DESCRIPTION")
+    assert "Cincinnati and Berkeley" in api.bot_description()
+
+    monkeypatch.setenv("KRIEGSPIEL_BOT_DESCRIPTION", api.LEGACY_DESCRIPTION)
+    monkeypatch.setattr(api, "post_json", lambda path, body: body)
+    assert api.sync_bot_profile()["description"] == api.DEFAULT_DESCRIPTION
