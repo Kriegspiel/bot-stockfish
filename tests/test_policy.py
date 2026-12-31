@@ -466,25 +466,31 @@ def test_king_probe_prices_rare_success_but_keeps_supported_and_announced_captur
 
 
 @pytest.mark.parametrize(
-    "check,probe,flight",
-    [("CHECK_FILE", "c3c4", "c3b3"), ("CHECK_RANK", "c3d3", "c3c2")],
+    "check,probe,flight,first,fen",
+    [
+        ("CHECK_FILE", "c3c4", "c3b3", "c3b4", "2r4k/8/8/8/p7/2K5/8/8 w - - 0 1"),
+        ("CHECK_RANK", "c3d3", "c3c2", "c3d2", "7k/8/8/8/8/1pK4r/8/8 w - - 0 1"),
+    ],
 )
-def test_low_clock_prefers_leaving_a_checked_line_unless_the_capture_was_announced(check, probe, flight):
+def test_refuted_king_plan_prefers_flight_without_changing_the_no_engine_fallback(check, probe, flight, first, fen):
     from dataclasses import replace
 
     from stockfish_bot.evidence import Event
 
-    last = Event(False, checks=(check,))
+    board = chess.Board(fen)
+    assert board.is_valid() and board.is_check()
+    assert [m for m in (first, probe, flight) if board.is_legal(chess.Move.from_uci(m))] == [first]
     belief = BeliefState(
         color=chess.WHITE,
         visible_fen="8/8/8/8/8/2K5/8/8 w - - 0 1",
-        legal_actions=(probe, flight),
-        events=(last,),
-        seconds_left=2,
+        legal_actions=(first, probe, flight),
+        events=(Event(False, checks=(check,)),),
+        positions=(fen,),
     )
-    assert ranked_actions(belief) == (flight, probe)
-    announced = replace(last, capture_square=chess.Move.from_uci(probe).to_square)
-    assert ranked_actions(replace(belief, events=(announced,))) == (probe, flight)
+    assert ranked_actions(belief, engine_factory=lambda _: FakeEngine({})) == (first, flight, probe)
+    short = ranked_actions(replace(belief, seconds_left=2))
+    assert short == fallback_ranked_actions(belief)
+    assert short.index(probe) < short.index(flight)
 
 
 def test_diagonal_pawn_check_still_allows_a_quiet_escape_along_the_diagonal():

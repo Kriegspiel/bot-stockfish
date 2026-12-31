@@ -230,6 +230,10 @@ def ranked_actions_with_engine(
                 and move.to_square != last.capture_square
                 and _along_checking_line(move, last.checks)
             )
+            # If the plan exhausts the samples, try other king steps first.
+            # Preserve the slots for blocks, recaptures and other pieces.
+            steps = iter(sorted((uci for uci in fallback if uci in king_steps), key=probes.__contains__))
+            fallback = tuple(next(steps) if uci in king_steps else uci for uci in fallback)
     plan = _attempt_plan(fallback, outcomes, bonuses, config.weights.retry, probes=probes)
     if reviews:
         second = replace(limit, time=seconds * 0.3) if seconds else limit
@@ -692,9 +696,9 @@ def fallback_ranked_actions(belief: BeliefState) -> tuple[str, ...]:
     board = visible_board(belief.visible_fen)
     last = latest_move(belief)
     capture = last.capture_square if last and not last.ours else None
-    checks = last.checks if last and not last.ours else ()
+    checked = bool(last and not last.ours and last.checks)
     scores = [
-        (uci, _fallback_score(belief, board=board, uci=uci, latest_capture=capture, checks=checks)) for uci in actions
+        (uci, _fallback_score(belief, board=board, uci=uci, latest_capture=capture, checked=checked)) for uci in actions
     ]
     order = _distinct_routes([uci for uci, _ in sorted(scores, key=lambda item: (-item[1], item[0]))])
     return _feasible_first(belief, board, order) if board else order
@@ -772,7 +776,7 @@ def _fallback_score(
     board: chess.Board | None,
     uci: str,
     latest_capture: chess.Square | None,
-    checks: tuple[str, ...],
+    checked: bool,
 ) -> float:
     move = parse_move(uci)
     if move is None:
@@ -794,9 +798,7 @@ def _fallback_score(
                 score += 90.0
         if latest_capture is not None and move.to_square == latest_capture:
             score += 260.0
-        elif checks and piece.piece_type == chess.KING and _along_checking_line(move, checks):
-            score -= 60
-        elif checks and piece.piece_type in (chess.QUEEN, chess.ROOK):
+        elif checked and piece.piece_type in (chess.QUEEN, chess.ROOK):
             # Try a king escape before risking a major on a checking line.
             score -= 100
     score += _centrality(move.to_square) * 4.0
