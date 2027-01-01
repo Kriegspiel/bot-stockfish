@@ -1,5 +1,17 @@
 # Release Notes
 
+## 1.17.0 — Keep the last queen or rook guarded
+
+- When an apparent pawn capture takes the last major piece away from
+  its king, prefer a nearby move that several Stockfish lines support.
+  Check the alternative against every tracked position for attacks and
+  stalemate. A hidden defender can otherwise take all our mating material.
+- Preserve unanimous first choices, mating moves, urgent defenses and
+  the original attempt after a refusal. A safe alternative can delay a
+  pawn capture even when the pawn was undefended.
+- Reuse the existing MultiPV results. Search limits, dependencies and
+  the checkpoint format are unchanged. Use fresh tuning state for this version.
+
 ## 1.16.0 — Review major moves missing from the engine sample
 
 - Check an early queen or rook attempt that none of the engine boards

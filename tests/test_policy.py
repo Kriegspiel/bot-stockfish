@@ -1680,3 +1680,126 @@ def test_only_the_latest_opponent_move_can_block_a_push():
     quiet = (captured, Event(True, "f1e1"), Event(False))
     belief = BeliefState(chess.WHITE, board.fen(), actions, events=quiet)
     assert _feasible_first(belief, board, actions) == actions
+
+
+def _last_major_view(piece="Q"):
+    boards = []
+    for king in (chess.H6, chess.H7, chess.G8, chess.F8):
+        for pawn in (chess.A7, chess.A6):
+            board = chess.Board(f"8/8/8/2p4p/8/2{piece}5/3K4/8 w - - 0 1")
+            board.set_piece_at(king, chess.Piece(chess.KING, chess.BLACK))
+            board.set_piece_at(pawn, chess.Piece(chess.PAWN, chess.BLACK))
+            assert board.is_valid() and not board.is_check()
+            boards.append(board.fen())
+    return BeliefState(
+        color=chess.WHITE,
+        visible_fen=f"8/8/8/8/8/2{piece}5/3K4/8 w - - 0 1",
+        legal_actions=("c3c5", "c3d3", "c3b3", "c3e3"),
+        positions=tuple(boards),
+    )
+
+
+@pytest.mark.parametrize("piece", ["Q", "R"])
+@pytest.mark.parametrize(
+    "clock,announced,expected",
+    [(10, False, "c3d3"), (5, False, "c3c5"), (10, True, "c3c5")],
+)
+def test_last_major_can_stay_guarded_without_another_search(piece, clock, announced, expected):
+    from dataclasses import replace
+
+    from stockfish_bot.evidence import Event
+
+    calls = []
+
+    class CountedEngine(FakeEngine):
+        def analyse(self, board, limit, *, root_moves, multipv):
+            calls.append(limit.time)
+            return super().analyse(board, limit, root_moves=root_moves, multipv=multipv)
+
+    engine = CountedEngine({"c3c5": 0, "c3d3": 10, "c3b3": -200, "c3e3": -220})
+    event = Event(False, capture_square=chess.C5 if announced else None)
+    belief = replace(_last_major_view(piece), events=(event,), seconds_left=clock)
+    config = StockfishConfig(multipv=2, random_seed=52)
+    order = ranked_actions(belief, config=config, engine_factory=lambda _: engine)
+    assert order[0] == expected
+    if expected == "c3d3":
+        assert order[1] == "c3c5"
+    assert sorted(order) == sorted(belief.legal_actions)
+    assert calls == pytest.approx([0.035] * 4 if clock >= 10 else [0.05] * 2)
+
+
+@pytest.mark.parametrize(
+    "scores,expected",
+    [
+        ([20, -100, None, None], "c3d3"),
+        ([20, None, None, None], "c3c5"),
+        ([20, 10, 5, -101], "c3c5"),
+        ([-20, -50, -40, -10], "c3c5"),
+    ],
+)
+def test_guard_requires_reported_close_scores_and_respects_unanimous_captures(scores, expected):
+    from stockfish_bot.policy import _guard_last_major
+
+    plan = ("c3c5", "c3d3")
+    take, guard = map(chess.Move.from_uci, plan)
+    lines = []
+    for best, score in zip((150, -900, 300, -250), scores):
+        row = {take: best}
+        if score is not None:
+            row[guard] = best + score
+        lines.append(row)
+    order = _guard_last_major(_last_major_view().positions, plan, lines, dict.fromkeys(plan, 0))
+    assert order[0] == expected
+
+
+@pytest.mark.parametrize("risk", ["attack", "piece", "runner", "refused", "mate", "no majority", "same line"])
+def test_guard_keeps_tactics_and_checks_positions_outside_the_engine_sample(risk):
+    from stockfish_bot.policy import _guard_last_major
+
+    positions = list(_last_major_view().positions)
+    board = chess.Board(positions[-1])
+    plan = ("c3c5", "c3c2" if risk == "same line" else "c3d3")
+    take, guard = map(chess.Move.from_uci, plan)
+    lines = [{take: 0, guard: 30} for _ in range(4)]
+    bonuses = dict.fromkeys(plan, 0)
+    if risk == "attack":
+        board.set_piece_at(chess.E5, chess.Piece(chess.KNIGHT, chess.BLACK))
+    if risk == "piece":
+        board.set_piece_at(chess.C5, chess.Piece(chess.BISHOP, chess.BLACK))
+    if risk == "runner":
+        board.set_piece_at(chess.A2, chess.Piece(chess.PAWN, chess.BLACK))
+    if risk == "refused":
+        bonuses[guard.uci()] = -75
+    if risk == "mate":
+        lines[0][take] = 99997
+    if risk == "no majority":
+        for i in range(4):
+            other = chess.Board(positions[i])
+            other.remove_piece_at(chess.C5)
+            positions[i] = other.fen()
+    assert board.is_valid() and not board.is_check()
+    positions[-1] = board.fen()
+    assert _guard_last_major(positions, plan, lines, bonuses) == plan
+
+
+@pytest.mark.skipif(not shutil.which("stockfish"), reason="local Stockfish binary required")
+@pytest.mark.parametrize("piece", ["Q", "R"])
+def test_stockfish_supports_guarded_move_when_a_king_can_retake(piece):
+    from stockfish_bot.policy import _guard_last_major, _sample_scores
+
+    plan = ("c3c5", "c3d3")
+    roots = list(map(chess.Move.from_uci, plan))
+    positions = []
+    lines = []
+    with chess.engine.SimpleEngine.popen_uci("stockfish") as engine:
+        for king in (chess.B5, chess.D5):
+            board = chess.Board(f"8/p7/8/2p4p/8/2{piece}5/3K4/8 w - - 0 1")
+            board.set_piece_at(king, chess.Piece(chess.KING, chess.BLACK))
+            assert board.is_valid() and all(board.is_legal(m) for m in roots)
+            positions.append(board.fen())
+            lines.append(
+                _sample_scores(
+                    board=board, root_moves=roots, engine=engine, limit=chess.engine.Limit(depth=6), multipv=2
+                )
+            )
+    assert _guard_last_major(positions, plan, lines, dict.fromkeys(plan, 0)) == ("c3d3", "c3c5")
