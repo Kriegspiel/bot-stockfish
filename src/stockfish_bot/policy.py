@@ -164,6 +164,7 @@ def ranked_actions_with_engine(
     outcome_boards = []
     reviews = []
     mate_roots = set()
+    blocked = _promotion_blockers(visible, belief.color) if ample_time else 0
     threatened = [_attacked_queens(board) for board in boards]
     if sum(map(bool, threatened)) * 3 < len(boards):
         threatened = [0] * len(boards)
@@ -183,17 +184,25 @@ def ranked_actions_with_engine(
             # MultiPV cannot report every legal root.
             review = ample_time and 2 <= config.multipv < len(legal) and (not seconds or seconds >= 0.02)
             first = replace(limit, time=seconds * 0.7) if review and seconds else limit
+            replies = {} if blocked and not board.is_check() else None
             lines = _sample_scores(
                 board=board,
                 root_moves=legal,
                 engine=engine,
                 limit=first,
                 multipv=config.multipv,
+                replies=replies,
             )
             # Small endings already check each legal move for mate in _tactics.
             if ample_time and board.occupied_co[not board.turn].bit_count() > 3:
                 mate_roots.update(m for m, score in lines.items() if score == _MATE_SCORE - 1)
             scores = _relative_scores(lines, legal, config.missing_multipv_margin)
+            # Credit one pawn tempo on this board only if the predicted
+            # reply still permits a safe promotion behind our own piece.
+            if replies:
+                for move, reply in replies.items():
+                    if chess.BB_SQUARES[move.from_square] & blocked and _opens_promotion(board, move, reply):
+                        scores[move] += config.weights.advance
             if review and lines:
                 reviews.append((len(outcomes), board, lines))
         outcomes.append(
@@ -460,6 +469,28 @@ def sample_hypothesis_boards(
     return tuple(boards[: max(0, count)])
 
 
+def _promotion_blockers(board: chess.Board, us: chess.Color) -> int:
+    pawns = board.pawns & board.occupied_co[us]
+    targets = chess.shift_up(pawns) & chess.BB_RANK_8 if us else chess.shift_down(pawns) & chess.BB_RANK_1
+    return targets & board.occupied_co[us] & ~board.kings
+
+
+def _opens_promotion(board: chess.Board, move: chess.Move, reply: chess.Move) -> bool:
+    """Test the promotion after the blocker moves and Stockfish's reply."""
+    target = move.from_square
+    pawn = target + (-8 if board.turn else 8)
+    line = board.copy(stack=False)
+    line.push(move)
+    if reply.to_square == move.to_square or not line.is_legal(reply):
+        return False
+    line.push(reply)
+    promotion = chess.Move(pawn, target, promotion=chess.QUEEN)
+    if not line.is_legal(promotion):
+        return False
+    line.push(promotion)
+    return not line.is_stalemate() and not any(line.generate_legal_captures(to_mask=chess.BB_SQUARES[target]))
+
+
 def _sample_scores(
     *,
     board: chess.Board,
@@ -467,6 +498,7 @@ def _sample_scores(
     engine: Any,
     limit: chess.engine.Limit,
     multipv: int,
+    replies: dict[chess.Move, chess.Move] | None = None,
 ) -> dict[chess.Move, float]:
     """Keep only the roots Stockfish actually reported for this position."""
     result = engine.analyse(
@@ -481,6 +513,8 @@ def _sample_scores(
         score = _engine_score(info, color=board.turn)
         if move in root_moves and score is not None:
             scores[move] = score
+            if replies is not None and len(info["pv"]) >= 2 and isinstance(info["pv"][1], chess.Move):
+                replies[move] = info["pv"][1]
     return scores
 
 

@@ -1,5 +1,19 @@
 # Release Notes
 
+## 1.12.0 — Clear a friendly piece from a promotion square
+
+- When our pawn is one step from promoting, use the reply in each
+  Stockfish line to check whether moving the blocker leaves the pawn
+  a safe promotion on the next turn. Credit one pawn advance on
+  qualifying boards. The bonus can break a close decision.
+- Skip checks and king moves. A missing or illegal reply, capture of
+  the blocker, illegal promotion, stalemate or immediate recapture
+  of the new queen earns no bonus.
+- Reuse the first search. A different proposed move can trigger the
+  existing review within the same time limit. The short-clock path,
+  dependencies and checkpoint format are unchanged. Use fresh tuning
+  state for this version.
+
 ## 1.11.0 — Compare a possible mating retry with earlier attempts
 
 - Review a Stockfish mate in one already planned after a refusal when

@@ -67,6 +67,15 @@ any of the three rulesets can still finish.
    Stockfish samples to consider a blockade or a capture on the predicted
    promotion square.
 
+   A friendly piece can also block our own promotion. When a pawn is
+   one step away, look at the reply Stockfish predicts after moving
+   that piece. On each analyzed board where the pawn can then queen,
+   add one pawn advance bonus (12 centipawns by default). Skip the
+   bonus if the blocker is the king, we are in check, the reply is
+   missing or illegal, the blocker is taken, or promotion allows an
+   immediate capture of the queen or causes stalemate. This uses the
+   first engine search and is disabled below ten seconds.
+
    In positions with more than three enemy pieces, Stockfish can find
    a mate in one that the material estimate discounts. For instance, a
    king attacks every adjacent square but cannot take a protected queen.
