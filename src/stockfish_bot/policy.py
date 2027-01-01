@@ -164,6 +164,7 @@ def ranked_actions_with_engine(
     outcome_boards = []
     reviews = []
     mate_roots = set()
+    evasions = []
     blocked = _promotion_blockers(visible, belief.color) if ample_time else 0
     threatened = [_attacked_queens(board) for board in boards]
     if sum(map(bool, threatened)) * 3 < len(boards):
@@ -193,6 +194,8 @@ def ranked_actions_with_engine(
                 multipv=config.multipv,
                 replies=replies,
             )
+            if ample_time and board.is_check():
+                evasions.append(lines)
             # Small endings already check each legal move for mate in _tactics.
             if ample_time and board.occupied_co[not board.turn].bit_count() > 3:
                 mate_roots.update(m for m, score in lines.items() if score == _MATE_SCORE - 1)
@@ -289,7 +292,48 @@ def ranked_actions_with_engine(
             # to work wherever the original speculative move was legal.
             if risk and not queen_review and any(risk.uci in row and plan[0] not in row for row in outcomes):
                 plan = _attempt_plan(fallback, outcomes, bonuses, config.weights.retry, probes=probes)
-    return _feasible_first(belief, visible, plan)
+    plan = _feasible_first(belief, visible, plan)
+    if len(evasions) >= 2 and last and not last.ours and last.checks:
+        flights = {
+            uci
+            for move, uci in moves.items()
+            if uci in king_steps
+            and move.to_square != last.capture_square
+            and check_direction(move.to_square, move.from_square) not in last.checks
+        }
+        # Count actual MultiPV lines, excluding a mate on the next reply.
+        # Missing roots have an estimated score but did not earn a vote.
+        preferred = {
+            uci
+            for move, uci in moves.items()
+            if uci in flights
+            and 2 * sum(move in lines and lines[move] > 1 - _MATE_SCORE for lines in evasions) > len(evasions)
+        }
+        plan = _flight_retries(plan, outcomes, flights, preferred)
+    return plan
+
+
+def _flight_retries(
+    plan: tuple[str, ...],
+    outcomes: Sequence[Mapping[str, tuple[float, float | None]]],
+    flights: set[str],
+    preferred: set[str],
+) -> tuple[str, ...]:
+    """After all samples fail, try a common escape before unsupported king steps."""
+    if not preferred:
+        return plan
+    # Preserve every attempt that would succeed first on any sampled board.
+    start = 1 + max(next(i for i, uci in enumerate(plan) if uci in row) for row in outcomes)
+    order = list(plan)
+    for i in range(start, len(order)):
+        uci = order[i]
+        if uci in preferred:
+            order.insert(start, order.pop(i))
+            start += 1
+        elif uci not in flights or any(uci in row for row in outcomes):
+            # Never cross a block, a recapture or another supported escape.
+            start = i + 1
+    return tuple(order)
 
 
 def _has_runner(board: chess.Board, square: chess.Square) -> bool:

@@ -1,5 +1,19 @@
 # Release Notes
 
+## 1.13.0 — Order king escapes after refusals
+
+- When refusals in check rule out every sampled position, prefer a
+  king step that Stockfish scored on a majority of the analyzed boards.
+  Require at least two engine boards. Ignore missing scores and lines
+  that allow mate on the next reply.
+- Pass only adjacent king steps that none of the samples allowed.
+  Preserve the original plan through the last supported attempt, along
+  with interpositions, announced recaptures and moves along the checking
+  line. A diagonal step can take a checker missed by every sample.
+- Reuse existing Stockfish results. The short-clock fallback, search
+  budget, dependencies and checkpoint format are unchanged. Use fresh
+  tuning state for this version.
+
 ## 1.12.0 — Clear a friendly piece from a promotion square
 
 - When our pawn is one step from promoting, use the reply in each
