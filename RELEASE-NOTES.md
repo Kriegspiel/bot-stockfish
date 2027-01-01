@@ -1,5 +1,17 @@
 # Release Notes
 
+## 1.20.0 — Give the last pawn king support before a risky promotion
+
+- After pushing the last pawn, use Stockfish's existing comparisons
+  to decide whether a king step should come before queening. Keep
+  the original promotion next if the referee refuses the king move.
+- Require lower exposure across the tracked positions and engine
+  support even where a queen could survive. A wrong guess can still
+  delay a safe promotion or cost a refusal.
+- Skip the change during check, an urgent defense, a capture call
+  or below ten seconds. No additional search, dependency or
+  deployment changes.
+
 ## 1.19.0 — Follow a refused slide to the last enemy piece
 
 - When both sides have one piece besides the king, prepare a different

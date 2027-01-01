@@ -164,6 +164,10 @@ def ranked_actions_with_engine(
     outcomes = []
     outcome_boards = []
     reviews = []
+    last_pawn = ample_time and visible.occupied.bit_count() == 2 and bool(
+        visible.pawns & (chess.BB_RANK_7 if belief.color else chess.BB_RANK_2)
+    )
+    pawn_lines = {}
     mate_roots = set()
     evasions = []
     blocked = _promotion_blockers(visible, belief.color) if ample_time else 0
@@ -195,6 +199,8 @@ def ranked_actions_with_engine(
                 multipv=config.multipv,
                 replies=replies,
             )
+            if last_pawn and lines:
+                pawn_lines[board.board_fen()] = lines
             if ample_time and board.is_check():
                 evasions.append(lines)
             # Small endings already check each legal move for mate in _tactics.
@@ -370,6 +376,17 @@ def ranked_actions_with_engine(
             if spare >= 3 and remaining == 2 and not rejected_moves(belief):
                 plan = _last_blocker_retry(engine, second, belief.positions, plan)
     plan = _feasible_first(belief, visible, plan)
+    if (
+        len(pawn_lines) >= 2
+        and not (urgent_defense or mate_roots or evasions)
+        and last
+        and not (last.ours or last.checks or last.pawn_capture_available or last.capture_square is not None)
+        and len(belief.events) >= 2
+    ):
+        # One supporting tempo, only on the turn after pushing the last pawn.
+        previous = belief.events[-2]
+        if previous.ours and previous.move_done and previous.uci and previous.uci[2:4] == plan[0][:2]:
+            plan = _escort_last_pawn(belief.positions, plan, pawn_lines)
     if len(evasions) >= 2 and last and not last.ours and last.checks:
         flights = {
             uci
@@ -387,6 +404,73 @@ def ranked_actions_with_engine(
             and 2 * sum(move in lines and lines[move] > 1 - _MATE_SCORE for lines in evasions) > len(evasions)
         }
         plan = _flight_retries(plan, outcomes, flights, preferred)
+    return plan
+
+
+def _escort_last_pawn(
+    positions: Sequence[str], plan: tuple[str, ...], lines: Mapping[str, Mapping[chess.Move, float]]
+) -> tuple[str, ...]:
+    """Delay a risky straight promotion when Stockfish prefers a king approach."""
+    push = chess.Move.from_uci(plan[0])
+    if push.promotion != chess.QUEEN or push.from_square % 8 != push.to_square % 8:
+        return plan
+    # Use real, paired MultiPV scores. A missing promotion or an estimated
+    # score after a review cannot establish a preference for the king.
+    paired = {key: row for key, row in lines.items() if push in row}
+    pawn = PIECE_VALUES[chess.PAWN]
+    if len(paired) < 2 or any(row[push] >= -pawn for row in paired.values()):
+        return plan
+
+    boards = [chess.Board(fen) for fen in positions]
+    losses = set()
+    for board in boards:
+        if not board.is_legal(push):
+            return plan
+        board.push(push)
+        if not any(board.generate_legal_moves()):
+            return plan
+        taken = any(board.generate_legal_captures(to_mask=chess.BB_SQUARES[push.to_square]))
+        board.pop()
+        if taken:
+            losses.add(board.board_fen())
+    if len(losses) < 2:
+        return plan
+
+    distance = chess.square_manhattan_distance
+    for uci in plan[1:]:
+        move = chess.Move.from_uci(uci)
+        if move.promotion or distance(move.to_square, push.to_square) >= distance(move.from_square, push.to_square):
+            continue
+        # Never average a tactical disaster away. Require at least one
+        # rook-sized improvement and a second independent preference.
+        rook = PIECE_VALUES[chess.ROOK]
+        if any(
+            row[move] < -_MATE_SCORE / 2 or max(row.values()) - row[move] >= rook
+            for row in lines.values()
+            if move in row
+        ):
+            continue
+        margins = {
+            key: row[move] - row[push] for key, row in paired.items() if move in row and row[move] > row[push]
+        }
+        if len(margins) < 2 or 2 * len(margins) < len(lines) or max(margins.values()) < rook:
+            continue
+        # If the queen can survive, require support in that case too.
+        if len(losses) < len(boards) and losses.issuperset(margins):
+            continue
+        # Cover the promotion square or plausibly take enemy material.
+        # Also require a lower capture rate across all legal placements.
+        useful = chess.square_distance(move.to_square, push.to_square) == 1
+        legal = danger = 0
+        for board in boards:
+            if board.is_legal(move):
+                useful = useful or board.is_capture(move)
+                legal += 1
+                board.push(move)
+                danger += any(board.generate_legal_captures(to_mask=chess.BB_SQUARES[push.from_square]))
+                board.pop()
+        if useful and 2 * legal > len(boards) and danger * len(boards) < len(losses) * legal:
+            return (uci,) + tuple(other for other in plan if other != uci)
     return plan
 
 
