@@ -228,6 +228,7 @@ def ranked_actions_with_engine(
     bonuses = _route_bonuses(belief, visible, moves, config.weights)
     if runner is not None and _has_runner(boards[0], runner):
         _cover_runner(boards[0], runner, moves, bonuses, config.weights)
+    urgent_defense = False
     if ample_time:
         promotion_risks = _promotion_risks(boards, runner, moves)
         # If a rejected probe exhausts the pool, try alternatives that
@@ -237,7 +238,9 @@ def ranked_actions_with_engine(
             fallback = tuple(sorted(fallback, key=covered.__contains__, reverse=True))
         for uci, penalty in promotion_risks.items():
             bonuses[uci] -= penalty
-        for uci, penalty in _mate_threats(belief.positions, moves).items():
+        mate_threats = _mate_threats(belief.positions, moves)
+        urgent_defense = bool(promotion_risks or mate_threats)
+        for uci, penalty in mate_threats.items():
             bonuses[uci] -= penalty
     probes = {
         uci
@@ -277,8 +280,7 @@ def ranked_actions_with_engine(
             if mate:
                 _credit_mate(mate, outcome_boards, outcomes)
                 changed = True
-        # Check just one exposed landing, possibly outside the UCI sample.
-        # The two searches must fit in unused review slots.
+        # Check at most one material threat with the two spare searches.
         risk = None
         queen_review = not cautious and bool(visible.queens)
         first = chess.Move.from_uci(plan[0])
@@ -287,9 +289,37 @@ def ranked_actions_with_engine(
             and all(plan[0] in row for row in outcomes)
             and any(first in lines and board.is_capture(first) for _, board, lines in reviews)
         )
-        if spare >= 2 and queen_review and not rook_review:
+        quiet = not (last and (last.checks or last.capture_square is not None))
+        # Avoid bringing a queen or rook off its home rank on the
+        # strength of a speculative attack during development.
+        home = chess.BB_RANK_1 if belief.color else chess.BB_RANK_8
+        deployed = (visible.queens | visible.rooks) & ~home
+        if (
+            spare >= 2
+            and quiet
+            and not (changed or mate_roots or urgent_defense or (last and last.pawn_capture_available))
+            and visible.piece_type_at(first.from_square) == chess.PAWN
+            and first.from_square % 8 == first.to_square % 8
+            and not first.promotion
+            and deployed
+            and len(reviews) == samples
+            and all(first in lines for _, _, lines in reviews)
+            and all(plan[0] in row for row in outcomes)
+        ):
+            # Both routes must work throughout the tactical sample.
+            # Keep the original plan as the fallback after a refusal.
+            escapes = [
+                move
+                for move in moves
+                if chess.BB_SQUARES[move.from_square] & deployed
+                and all(move.uci() in row for row in outcomes)
+            ]
+            escape = _major_escape(engine, second, belief.positions, first, escapes, config.multipv, outcome_boards)
+            if escape:
+                plan = (escape,) + tuple(uci for uci in plan if uci != escape)
+        elif spare >= 2 and queen_review and not rook_review:
             risk = _queen_risk(engine, second, outcome_boards, plan, outcomes)
-        elif spare >= 2 and not (last and (last.checks or last.capture_square is not None)):
+        elif spare >= 2 and quiet:
             review_risk = _rook_risk if rook_review else _speculative_capture_risk
             risk = review_risk(engine, second, outcome_boards, plan[0], outcomes)
         if changed or risk:
@@ -787,6 +817,81 @@ def _compare_capture(
         if swing <= PIECE_VALUES[chess.ROOK] - PIECE_VALUES[chess.QUEEN]:
             return _CaptureRisk(uci, positions, max(-450.0, swing))
     return None
+
+
+def _major_escape(
+    engine: Any,
+    limit: chess.engine.Limit,
+    positions: Sequence[str],
+    push: chess.Move,
+    escapes: Collection[chess.Move],
+    multipv: int,
+    samples: Sequence[chess.Board],
+) -> str | None:
+    """Check whether a pawn push leaves a stationary rook or queen hanging."""
+    if not escapes:
+        return None
+    targets = sum(chess.BB_SQUARES[s] for s in {move.from_square for move in escapes})
+    threshold = PIECE_VALUES[chess.QUEEN] - PIECE_VALUES[chess.ROOK]
+    seen = {}
+    pairs = {}
+    for fen in positions:
+        board = chess.Board(fen)
+        if not board.is_legal(push):
+            continue
+        board.push(push)
+        for reply in board.generate_legal_captures(to_mask=targets):
+            gain = _reply_gain(board, reply)
+            if gain < threshold:
+                continue
+            piece = board.piece_type_at(reply.from_square)
+            prior = seen.setdefault((piece, reply), fen)
+            if prior.partition(" ")[0] != fen.partition(" ")[0]:
+                # Pawn capture announcements make these attacks easier to find.
+                pairs.setdefault(reply, (piece == chess.PAWN, gain, prior, fen))
+    if not pairs:
+        return None
+    threat = max(pairs, key=lambda move: pairs[move][:2])
+    boards = [chess.Board(fen) for fen in pairs[threat][2:]]
+
+    def exposed(board: chess.Board, move: chess.Move, target: chess.Square) -> bool:
+        gain = _material_gain(board, move)
+        board.push(move)
+        replies = board.generate_legal_captures(to_mask=chess.BB_SQUARES[target])
+        loses = any(_reply_gain(board, reply) - gain >= threshold for reply in replies)
+        board.pop()
+        return loses
+
+    # Two favorable comparisons cannot justify increasing the number
+    # of tactical boards where we lose the piece for little in return.
+    before = sum(exposed(board, push, threat.to_square) for board in samples)
+    roots = [push]
+    for move in escapes:
+        if move.from_square != threat.to_square:
+            continue
+        if all(
+            board.is_legal(move)
+            and not board.is_attacked_by(
+                not board.turn, move.to_square, board.occupied & ~chess.BB_SQUARES[move.from_square]
+            )
+            for board in boards
+        ) and sum(exposed(board, move, move.to_square) for board in samples) <= before:
+            roots.append(move)
+    if not 2 <= len(roots) <= multipv:
+        return None
+
+    # Each search must prefer the same escape by a clear margin over
+    # the push. Never compare absolute scores from different searches.
+    winner = None
+    for board in boards:
+        scores = _sample_scores(board=board, root_moves=roots, engine=engine, limit=limit, multipv=len(roots))
+        if len(scores) != len(roots):
+            return None
+        best = max(scores, key=scores.get)
+        if scores[best] - scores[push] < threshold or (winner and winner != best):
+            return None
+        winner = best
+    return winner.uci()
 
 
 def _attacked_queens(board: chess.Board) -> int:

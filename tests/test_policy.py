@@ -1040,6 +1040,158 @@ def test_stockfish_checks_the_pawn_capture_board_even_when_it_comes_second():
     assert all(not b.move_stack for b in boards)
 
 
+_PAWN_APPROACH = "7k/6pp/p7/3p4/8/4R3/P7/6K1 w - - 0 1"
+_ROOK_THREAT = "7k/6pp/p7/8/3p4/4R3/P7/6K1 w - - 0 1"
+_SECOND_THREAT = "7k/6pp/1p6/8/3p4/4R3/P7/6K1 w - - 0 1"
+
+
+@pytest.mark.parametrize(
+    "rule, clock, samples, pawn_call, expected, times",
+    [
+        ("cincinnati", 60, 4, False, "e3f3", [0.035] * 4 + [0.015] * 2),
+        ("wild16", 60, 4, False, "e3f3", [0.035] * 4 + [0.015] * 2),
+        ("berkeley", 60, 4, False, "e3f3", [0.035] * 4 + [0.015] * 2),
+        ("cincinnati", 60, 4, True, "a2a3", [0.035] * 4),
+        ("cincinnati", 60, 1, False, "a2a3", [0.035]),
+        ("cincinnati", 5, 4, False, "a2a3", [0.05] * 2),
+    ],
+)
+def test_quiet_push_can_leave_a_stationary_rook_exposed(rule, clock, samples, pawn_call, expected, times):
+    from stockfish_bot.evidence import Event
+
+    calls = []
+
+    class ReviewEngine(FakeEngine):
+        def analyse(self, board, limit, *, root_moves, multipv):
+            assert all(board.is_legal(move) for move in root_moves)
+            calls.append((limit.time, board.fen(), {move.uci() for move in root_moves}))
+            self.scores = {"a2a3": -500 if board.pawns & chess.BB_D4 else 100, "e3f3": 20}
+            return super().analyse(board, limit, root_moves=root_moves, multipv=multipv)
+
+    belief = BeliefState(
+        color=chess.WHITE,
+        visible_fen="8/8/8/8/8/4R3/P7/6K1 w - - 0 1",
+        legal_actions=("a2a3", "e3f3", "a2a4"),
+        positions=(_PAWN_APPROACH,) * 14 + (_ROOK_THREAT, _SECOND_THREAT),
+        events=(Event(False, has_pawn_capture=pawn_call),),
+        seconds_left=clock,
+        ruleset=rule,
+    )
+    config = StockfishConfig(sample_count=samples, multipv=2, random_seed=8)
+    order = ranked_actions(belief, config=config, engine_factory=lambda _: ReviewEngine({}))
+    assert order[0] == expected
+    assert sorted(order) == sorted(belief.legal_actions)
+    assert [t for t, *_ in calls] == pytest.approx(times)
+    if expected == "e3f3":
+        assert order[1] == "a2a3"
+        assert all(fen == _PAWN_APPROACH for _, fen, _ in calls[:4])
+        assert [fen for _, fen, _ in calls[4:]] == [_ROOK_THREAT, _SECOND_THREAT]
+        assert all(moves == {"a2a3", "e3f3"} for _, _, moves in calls[4:])
+
+
+def test_a_speculative_attack_does_not_bring_the_queen_off_its_home_rank():
+    safe = "7k/6pp/p7/5n2/8/8/P7/3Q2K1 w - - 0 1"
+    threats = (
+        "7k/6pp/p7/8/8/8/P4n2/3Q2K1 w - - 0 1",
+        "7k/6pp/1p6/8/8/8/P4n2/3Q2K1 w - - 0 1",
+    )
+    calls = []
+
+    class HomeEngine(FakeEngine):
+        def analyse(self, board, limit, *, root_moves, multipv):
+            calls.append(board.fen())
+            self.scores = {"a2a3": 100 if board.fen() == safe else -800, "d1d2": 10}
+            return super().analyse(board, limit, root_moves=root_moves, multipv=multipv)
+
+    belief = BeliefState(
+        color=chess.WHITE,
+        visible_fen="8/8/8/8/8/8/P7/3Q2K1 w - - 0 1",
+        legal_actions=("a2a3", "d1d2", "a2a4"),
+        positions=(safe,) * 14 + threats,
+    )
+    config = StockfishConfig(multipv=2, random_seed=8)
+    order = ranked_actions(belief, config=config, engine_factory=lambda _: HomeEngine({}))
+    assert order[0] == "a2a3"
+    assert calls == [safe] * 4
+
+
+@pytest.mark.parametrize(
+    "second",
+    [
+        _ROOK_THREAT[:-3] + "1 2",  # Same placement, different counters.
+        _PAWN_APPROACH,  # No second capture.
+        "7k/6pp/1p6/8/5p2/4R3/P7/6K1 w - - 0 1",  # Different pawn route.
+        "3k4/6pp/p7/8/3p4/4R3/P7/3R2K1 w - - 0 1",  # Pinned pawn.
+        "7k/6pp/p7/8/3p4/p3R3/P7/6K1 w - - 0 1",  # The push is blocked.
+        "7k/6pp/p7/8/3p2p1/4R3/P7/6K1 w - - 0 1",  # The escape is attacked too.
+    ],
+)
+def test_stationary_piece_needs_the_same_capture_and_a_safe_exit_on_both_boards(second):
+    from stockfish_bot.policy import _major_escape
+
+    assert chess.Board(second).is_valid()
+    push, escape = map(chess.Move.from_uci, ("a2a3", "e3f3"))
+    samples = [chess.Board(_PAWN_APPROACH)]
+    result = _major_escape(None, chess.engine.Limit(depth=1), [_ROOK_THREAT, second], push, [escape], 2, samples)
+    assert result is None
+
+
+def test_two_review_boards_cannot_override_a_more_exposed_escape_in_the_tactical_sample():
+    from stockfish_bot.policy import _major_escape
+
+    # The full pool permits d4xe3. On the two tactical boards a different
+    # pawn can take the escaping rook on f3 instead.
+    positions = [_ROOK_THREAT, _SECOND_THREAT]
+    push, escape = map(chess.Move.from_uci, ("a2a3", "e3f3"))
+    samples = [chess.Board(fen.replace("3p4", "6p1")) for fen in positions]
+    before = [b.fen() for b in samples]
+    assert _major_escape(None, chess.engine.Limit(depth=1), positions, push, [escape], 2, samples) is None
+    assert [b.fen() for b in samples] == before
+    assert all(not b.move_stack for b in samples)
+
+
+@pytest.mark.parametrize(
+    "second, expected",
+    [
+        ({"a2a3": 800, "e3f3": 1200, "e3d3": 850}, "e3f3"),
+        ({"a2a3": 800, "e3f3": 1199, "e3d3": 850}, None),
+        ({"a2a3": 800, "e3f3": 1200, "e3d3": 1300}, None),
+        (None, None),
+    ],
+)
+def test_both_searches_must_agree_on_the_same_escape_with_a_clear_margin(second, expected):
+    from stockfish_bot.policy import _major_escape
+
+    class Comparison(FakeEngine):
+        def analyse(self, board, limit, *, root_moves, multipv):
+            assert multipv == len(root_moves) == 3
+            if board.fen() == _SECOND_THREAT:
+                if not second:
+                    return []
+                self.scores = second
+            return super().analyse(board, limit, root_moves=root_moves, multipv=multipv)
+
+    engine = Comparison({"a2a3": -500, "e3f3": -100, "e3d3": -300})
+    push, *escapes = map(chess.Move.from_uci, ("a2a3", "e3f3", "e3d3"))
+    positions = [_ROOK_THREAT, _SECOND_THREAT]
+    samples = [chess.Board(_PAWN_APPROACH)]
+    assert _major_escape(None, chess.engine.Limit(depth=1), positions, push, escapes, 2, samples) is None
+    assert _major_escape(engine, chess.engine.Limit(depth=1), positions, push, escapes, 3, samples) == expected
+
+
+@pytest.mark.skipif(not shutil.which("stockfish"), reason="local Stockfish binary required")
+@pytest.mark.parametrize("piece", ["R", "Q"])
+def test_stockfish_can_save_a_major_piece_with_a_back_rank_mate(piece):
+    from stockfish_bot.policy import _major_escape
+
+    positions = [fen.replace("R", piece) for fen in (_ROOK_THREAT, _SECOND_THREAT)]
+    push, escape = map(chess.Move.from_uci, ("a2a3", "e3e8"))
+    assert all(chess.Board(fen).san(escape).endswith("#") for fen in positions)
+    with chess.engine.SimpleEngine.popen_uci("stockfish") as engine:
+        samples = [chess.Board(positions[0])]
+        assert _major_escape(engine, chess.engine.Limit(depth=6), positions, push, [escape], 2, samples) == "e3e8"
+
+
 def test_fallback_prefers_a_king_flight_to_an_unconfirmed_major_block():
     from dataclasses import replace
 
