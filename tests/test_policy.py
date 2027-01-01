@@ -1989,3 +1989,144 @@ def test_stockfish_prefers_taking_the_last_rook_to_stopping_in_its_path(white):
     with chess.engine.SimpleEngine.popen_uci("stockfish") as engine:
         order = _last_blocker_retry(engine, chess.engine.Limit(depth=6), [board.fen()], plan)
     assert order == (plan[0], plan[2], plan[1])
+
+
+def _last_pawn_boards():
+    boards = []
+    for king in (chess.B2, chess.B3, chess.B4, chess.B5):
+        board = chess.Board("8/5n1P/5K2/8/3p4/2p5/8/8 w - - 0 1")
+        board.set_piece_at(king, chess.Piece(chess.KING, chess.BLACK))
+        assert board.is_valid() and not board.is_check()
+        boards.append(board)
+    return boards
+
+
+@pytest.mark.parametrize(
+    "clock,previous,announced,first",
+    [
+        (10, "h6h7", False, "f6f7"),
+        (9, "h6h7", False, "h7h8q"),
+        (10, "e5f6", False, "h7h8q"),
+        (10, "h6h7", True, "h7h8q"),
+    ],
+)
+def test_last_pawn_uses_one_king_tempo_only_after_a_quiet_advance(clock, previous, announced, first):
+    from stockfish_bot.evidence import Event
+
+    boards = _last_pawn_boards()
+    for board in boards[2:]:
+        board.remove_piece_at(chess.F7)
+        board.set_piece_at(chess.F5, chess.Piece(chess.KNIGHT, chess.BLACK))
+    belief = BeliefState(
+        color=chess.WHITE,
+        visible_fen="8/7P/5K2/8/8/8/8/8 w - - 0 1",
+        legal_actions=("h7h8q", "f6f7", "h7h8n"),
+        positions=tuple(board.fen() for board in boards),
+        events=(Event(True, previous), Event(False, pawn_tries=int(announced))),
+        seconds_left=clock,
+    )
+    calls = []
+
+    class CountedEngine(FakeEngine):
+        def analyse(self, board, limit, *, root_moves, multipv):
+            calls.append(limit.time)
+            self.scores["h7h8q"] = -550 if board.king(chess.BLACK) == chess.B2 else -150
+            return super().analyse(board, limit, root_moves=root_moves, multipv=multipv)
+
+    engine = CountedEngine({"f6f7": 0, "h7h8n": -600})
+    order = ranked_actions(belief, config=StockfishConfig(random_seed=42), engine_factory=lambda _: engine)
+    assert order[0] == first
+    if first == "f6f7":
+        assert order[1] == "h7h8q"
+    assert sorted(order) == sorted(belief.legal_actions)
+    assert calls == pytest.approx([0.05] * (4 if clock >= 10 else 2))
+
+
+@pytest.mark.parametrize(
+    "pairs",
+    [
+        [(-600, 0), (None, 10), (-400, None)],  # Only one paired comparison.
+        [(-600, 0), (-400, 30), (0, None)],  # A drawing promotion is plausible.
+        [(-600, 0), (-400, 30), (-500, -99996)],  # A forced loss after the king move.
+        [(-500, -400), (-350, -250)],  # No more than one pawn of benefit.
+        [(-5000, 0), (-300, -250), (-300, -800)],  # One clear line against the king move.
+        [(-450, 0), (-400, 0)],  # No rook-sized swing.
+    ],
+)
+def test_last_pawn_requires_paired_engine_support(pairs):
+    from stockfish_bot.policy import _escort_last_pawn
+
+    plan = ("h7h8q", "f6f7")
+    lines = [
+        {chess.Move.from_uci(uci): value for uci, value in zip(plan, pair) if value is not None} for pair in pairs
+    ]
+    boards = _last_pawn_boards()
+    scores = dict(zip((b.board_fen() for b in boards), lines))
+    assert _escort_last_pawn([b.fen() for b in boards], plan, scores) == plan
+
+
+@pytest.mark.parametrize("guard", ["blocked", "safe", "rare", "pawn", "away", "wait", "capture", "underpromotion"])
+def test_last_pawn_checks_the_entire_pool_and_preserves_other_promotions(guard):
+    from stockfish_bot.policy import _escort_last_pawn
+
+    boards = _last_pawn_boards()
+    plan = ("h7h8q", "f6f7")
+    if guard == "blocked":
+        boards[-1].set_piece_at(chess.H8, chess.Piece(chess.ROOK, chess.BLACK))
+    elif guard == "safe":
+        for board in boards[1:]:
+            board.remove_piece_at(chess.F7)
+    elif guard == "rare":
+        for board in boards[2:]:
+            board.set_piece_at(chess.F8, chess.Piece(chess.ROOK, chess.BLACK))
+    elif guard == "pawn":
+        for board in boards:
+            board.set_piece_at(chess.H4, chess.Piece(chess.ROOK, chess.BLACK))
+    elif guard == "away":
+        plan = ("h7h8q", "f6e5")
+    elif guard == "wait":
+        plan = ("h7h8q", "f6g6")
+    elif guard == "capture":
+        plan = ("h7g8q", "f6f7")
+    else:
+        plan = ("h7h8n", "f6f7")
+    lines = {b.board_fen(): {chess.Move.from_uci(plan[0]): -600, chess.Move.from_uci(plan[1]): 0} for b in boards}
+    assert _escort_last_pawn([board.fen() for board in boards], plan, lines) == plan
+
+
+@pytest.mark.skipif(not shutil.which("stockfish"), reason="local Stockfish binary required")
+@pytest.mark.parametrize("white", [True, False])
+def test_stockfish_can_remove_a_knight_covering_the_promotion_square(white):
+    from stockfish_bot.policy import _escort_last_pawn, _sample_scores
+
+    plan = ("h7h8q", "f6f7") if white else ("h2h1q", "f3f2")
+    boards = [board if white else board.mirror() for board in _last_pawn_boards()]
+    with chess.engine.SimpleEngine.popen_uci("stockfish") as engine:
+        lines = [
+            _sample_scores(
+                board=board,
+                root_moves=list(map(chess.Move.from_uci, plan)),
+                engine=engine,
+                limit=chess.engine.Limit(depth=6),
+                multipv=2,
+            )
+            for board in boards
+        ]
+    scores = dict(zip((b.board_fen() for b in boards), lines))
+    assert _escort_last_pawn([board.fen() for board in boards], plan, scores) == plan[::-1]
+
+
+def test_king_support_cannot_come_only_from_boards_that_lose_the_queen():
+    from stockfish_bot.policy import _escort_last_pawn
+
+    boards = _last_pawn_boards()
+    plan = ("h7h8q", "f6f7")
+    push, step = map(chess.Move.from_uci, plan)
+    for board in boards[2:]:
+        board.remove_piece_at(chess.F7)
+    scores = {board.board_fen(): {push: -800, step: -100} for board in boards[:2]}
+    scores.update({board.board_fen(): {push: -250, step: -300} for board in boards[2:]})
+    positions = [board.fen() for board in boards]
+    assert _escort_last_pawn(positions, plan, scores) == plan
+    scores[boards[-1].board_fen()][step] = -100
+    assert _escort_last_pawn(positions, plan, scores) == plan[::-1]

@@ -80,6 +80,23 @@ any of the three rulesets can still finish.
    immediate capture of the queen or causes stalemate. This uses the
    first engine search and is disabled below ten seconds.
 
+   After advancing the last pawn, the king can take one step closer
+   before queening. Try this only on a quiet turn with at least ten
+   seconds left. The straight promotion must be legal throughout the
+   pool, allow immediate recapture on at least two placements and
+   score worse than a pawn down wherever Stockfish reports it.
+   Preserve promotions that can end the game immediately.
+
+   Compare the two moves within each original Stockfish search. At
+   least two distinct placements and at least half the searches must
+   favor the king, one by a rook or more. If the queen could survive,
+   require a vote in that situation too. Reject a king step if any
+   reported line puts it a rook behind the best move or shows a forced
+   loss by mate. It must cover the promotion square or plausibly take
+   material, work on most boards and reduce the immediate capture
+   rate. Keep promotion as the next attempt if the step is refused.
+   No additional engine search is needed.
+
    In positions with more than three enemy pieces, Stockfish can find
    a mate in one that the material estimate discounts. For instance, a
    king attacks every adjacent square but cannot take a protected queen.
