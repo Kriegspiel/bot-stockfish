@@ -1,5 +1,17 @@
 # Release Notes
 
+## 1.16.0 — Review major moves missing from the engine sample
+
+- Check an early queen or rook attempt that none of the engine boards
+  allows. Require two different remaining positions where a legal
+  reply wins at least 400 centipawns on the arriving piece.
+- Try another route for the same piece only if an original Stockfish
+  line supports it and it avoids that loss on every remaining sample.
+  Require a 400-centipawn improvement on each of two direct searches.
+- Preserve earlier probes, reuse existing review slots and skip the
+  comparison below ten seconds. The clock caps, dependencies and
+  checkpoint format are unchanged. Use fresh tuning state for this version.
+
 ## 1.15.0 — Check for an exposed rook or queen before pushing a pawn
 
 - Look for the same legal capture on two distinct positions in the
