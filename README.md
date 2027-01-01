@@ -46,10 +46,14 @@ any of the three rulesets can still finish.
    and en passant in the hypotheses. Berkeley uses a distribution over
    surviving pawn counts and preserves multiple possible capture types.
 2. When no candidate survives an early turn, first replay a wider opening
-   tree if the clock allows. Otherwise sample replacements from the latest
-   referee evidence, public material and occupancy estimates. Recovered
-   positions may disagree with earlier turns. A Wild 16 or Cincinnati call
-   ruling out pawn captures also rules out a pawn on the opponent's next
+   tree with at least ten seconds left or no reported clock. Keep up to
+   512 branches through seven plies and ten events, then up to 256 through
+   fourteen plies and twenty events. The limit includes rejected attempts.
+   Keep at most 64 positions after replay. If replay fails or is skipped,
+   sample replacements from the latest referee evidence, public material
+   and occupancy estimates. These estimates can disagree with earlier
+   turns. A Wild 16 or Cincinnati call ruling out pawn captures also
+   rules out a pawn on the opponent's next
    capture square. A missing call and Berkeley silence leave that option open.
    A finite pool can miss the real position. If no usable position survives, use the public heuristic order.
 3. Score moves relative to the best Stockfish line on each analyzed board.
@@ -80,11 +84,15 @@ any of the three rulesets can still finish.
    a mate in one that the material estimate discounts. For instance, a
    king attacks every adjacent square but cannot take a protected queen.
    Check each mate in one reported in the initial engine pass against
-   every position in the pool. Require a legal move on every board, no
-   stalemates and at least two distinct mating positions. Credit a strict
-   majority immediately. A positive Wild 16 or Cincinnati pawn call
-   guarantees a capture opportunity, so in that case require mate on
-   every board. Use the usual reward only on boards that actually mate.
+   every position in the pool. Require no stalemates and at least two
+   distinct mating positions. Normally the move must be legal on every
+   board. Through fourteen completed plies, if every move count matches
+   the game, a hidden blocker on a bishop, rook or queen line can cost a
+   retry. Count that board against the required strict majority and keep
+   the next attempt available. Never relax a check evasion. A positive
+   Wild 16 or Cincinnati pawn call guarantees a capture opportunity, so
+   in that case require mate on every board. Use the usual reward only
+   on boards that actually mate.
 
    Without a majority, a possible mate may already be the first move
    that would succeed on some engine boards after earlier attempts fail.

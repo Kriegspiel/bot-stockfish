@@ -329,3 +329,42 @@ def test_recovery_uses_the_call_before_the_capture_only(ruleset, announcement, e
         assert recovered
         for fen in recovered:
             assert chess.Board(fen).piece_type_at(chess.C2) in (chess.QUEEN, chess.ROOK, chess.BISHOP, chess.KNIGHT)
+
+
+def _quiet_opening(plies, clock):
+    # Our knight comes home every four plies. No opponent destination
+    # is disclosed, but every opponent move was quiet and gave no check.
+    moves = ("g1f3", "f3g1") * (plies // 4)
+    events = tuple(event for move in moves for event in (Event(True, move), Event(False)))
+    return replace(opening(), events=events, seconds_left=clock)
+
+
+@pytest.mark.parametrize("plies", [8, 12])
+def test_replay_depleted_opening_beyond_seven_plies_from_public_events(plies):
+    belief = _quiet_opening(plies, 10)
+    positions = track_positions(belief, None)
+    assert 0 < len(positions) <= POOL_SIZE
+    for fen in positions:
+        board = chess.Board(fen)
+        assert board.is_valid() and not board.is_check()
+        assert board.fullmove_number == 1 + plies // 2
+        assert board.occupied_co[chess.WHITE] == chess.BB_RANK_1 | chess.BB_RANK_2
+        assert board.occupied_co[chess.BLACK].bit_count() == 16
+
+
+@pytest.mark.parametrize("plies,clock", [(8, 9.99), (16, 1200)])
+def test_long_or_short_clock_recovery_skips_opening_replay(monkeypatch, plies, clock):
+    def no_replay(*args, **kwargs):
+        pytest.fail("unexpected opening replay")
+
+    monkeypatch.setattr("stockfish_bot.positions._advance", no_replay)
+    assert track_positions(_quiet_opening(plies, clock), None)
+
+
+def test_failed_extended_opening_does_not_reseed_fallback():
+    # No legal opening starts with this queen move through our own pawn.
+    belief = _quiet_opening(8, 10)
+    impossible = replace(belief, events=(Event(True, "d1d5"), *belief.events[1:]))
+    positions = track_positions(impossible, None)
+    assert positions
+    assert positions == track_positions(replace(impossible, seconds_left=5), None)

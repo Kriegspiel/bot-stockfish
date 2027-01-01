@@ -1,5 +1,18 @@
 # Release Notes
 
+## 1.18.0 — Recover opening evidence for a possible mate
+
+- If all tracked positions disappear, replay up to fourteen opening plies
+  and twenty events before estimating the missing pieces. Use a smaller
+  search for the extra turns and skip replay below ten seconds. A failed
+  extra search leaves the original fallback sampling sequence intact.
+- When Stockfish finds mate in one on an opening board, a hidden blocker
+  can force a retry. Count that possibility against the majority needed
+  to try the mate. Keep the stricter checks for pawn calls, check evasions,
+  stalemate and positions whose move counts disagree with the opening.
+- Replay can take extra time and change later estimates. The stored pool
+  stays capped at 64 boards. Engine limits and deployment are unchanged.
+
 ## 1.17.0 — Keep the last queen or rook guarded
 
 - When an apparent pawn capture takes the last major piece away from

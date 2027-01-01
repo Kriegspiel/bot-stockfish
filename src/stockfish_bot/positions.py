@@ -19,6 +19,7 @@ from stockfish_bot.evidence import Event, check_direction
 # Only a subset needs expensive engine analysis. Keep extra alternatives so
 # that uncommon observations on the next turn have a chance to survive.
 POOL_SIZE = 64
+OPENING_PLIES = 14
 
 
 def latest_move(belief: BeliefState) -> Event | None:
@@ -233,7 +234,8 @@ def track_positions(belief: BeliefState, snapshot: Mapping[str, Any] | None) -> 
     if sum(event.move_done for event in belief.events[cursor:]) > 6:
         # A stale checkpoint must not trigger an unbounded replay.
         boards = []
-    rng = random.Random(f"{belief.game_id}|{belief.visible_fen}|{len(belief.events)}")
+    seed = f"{belief.game_id}|{belief.visible_fen}|{len(belief.events)}"
+    rng = random.Random(seed)
     if not boards and sum(e.move_done for e in belief.events) <= 6:
         boards = [chess.Board()]
     prior = boards
@@ -248,17 +250,23 @@ def track_positions(belief: BeliefState, snapshot: Mapping[str, Any] | None) -> 
     # wider opening tree once before relaxing any historical constraints.
     if (
         not boards
-        and 0 < len(belief.events) <= 10
-        and sum(e.move_done for e in belief.events) <= 7
+        and 0 < len(belief.events) <= 20
         and (belief.seconds_left is None or belief.seconds_left >= 10)
+        and (plies := sum(e.move_done for e in belief.events)) <= OPENING_PLIES
     ):
+        # Keep the original search through seven plies. Halve its width
+        # for longer histories and leave the recovery RNG untouched if
+        # the extra replay finds no explanation.
+        extended = plies > 7 or len(belief.events) > 10
+        replay = random.Random(seed) if extended else rng
+        width = 256 if extended else 512
         boards = [chess.Board()]
         for event in belief.events:
-            boards = _advance(boards, event, belief.color, rng, limit=512)
+            boards = _advance(boards, event, belief.color, replay, limit=width)
             if not boards:
                 break
         if len(boards) > POOL_SIZE:
-            boards = rng.sample(boards, POOL_SIZE)
+            boards = replay.sample(boards, POOL_SIZE)
 
     last = latest_move(belief)
     failed = rejected_moves(belief)
