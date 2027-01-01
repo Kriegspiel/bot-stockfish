@@ -364,6 +364,16 @@ def ranked_actions_with_engine(
                 plan = _attempt_plan(fallback, outcomes, bonuses, config.weights.retry, probes=probes)
         if (
             quiet
+            and spare >= 3
+            and len(reviews) == samples
+            and visible.occupied.bit_count() > 2
+            and outcome_boards[0].occupied_co[not belief.color].bit_count() > 2
+            and not (urgent_defense or mate_roots or (last and last.pawn_capture_available))
+        ):
+            # At most two spare searches went to earlier material reviews.
+            plan = _review_blocked_raid(engine, second, plan, outcome_boards, reviews, outcomes)
+        if (
+            quiet
             and visible.occupied.bit_count() == 2
             and (visible.queens or visible.rooks)
             and len(reviews) == samples >= 2
@@ -405,6 +415,64 @@ def ranked_actions_with_engine(
         }
         plan = _flight_retries(plan, outcomes, flights, preferred)
     return plan
+
+
+def _review_blocked_raid(
+    engine: Any,
+    limit: chess.engine.Limit,
+    plan: tuple[str, ...],
+    boards: Sequence[chess.Board],
+    reviews: Sequence[tuple[int, chess.Board, dict[chess.Move, float]]],
+    outcomes: Sequence[Mapping[str, tuple[float, float | None]]],
+) -> tuple[str, ...]:
+    """Compare a speculative major capture with the next retry after a refused slide."""
+    if len(plan) < 3:
+        return plan
+    first, retry, other = map(chess.Move.from_uci, plan[:3])
+    majors = (chess.ROOK, chess.QUEEN)
+    if (
+        first.from_square != retry.from_square
+        or not chess.between(first.from_square, first.to_square) & chess.BB_SQUARES[retry.to_square]
+        or boards[0].piece_type_at(first.from_square) not in majors
+    ):
+        return plan
+    # Only hypotheses where the long slide failed can inform its retry.
+    remaining = [i for i, row in enumerate(outcomes) if plan[0] not in row]
+    supports = [i for i in remaining if plan[1] in outcomes[i]]
+    if len(remaining) < 4 or len(supports) != 1:
+        return plan
+    witness = supports[0]
+    if boards[witness].piece_type_at(retry.to_square) not in majors or plan[2] not in outcomes[witness]:
+        return plan
+    if 2 * sum(plan[2] in outcomes[i] for i in remaining) <= len(remaining):
+        return plan
+    # Check the existing MultiPV lines where both slides fail and
+    # the alternative works. Missing scores give no support.
+    support = False
+    for index, _, lines in reviews:
+        if index not in remaining or index == witness or plan[2] not in outcomes[index]:
+            continue
+        if (
+            other not in lines
+            or max(lines.values()) - lines[other] > 2 * PIECE_VALUES[chess.PAWN]
+            or lines[other] < -_MATE_SCORE / 2
+        ):
+            return plan
+        support = True
+    if not support:
+        return plan
+
+    # Compare both moves on the one board with the capture, even
+    # when it was missing from the initial engine sample.
+    scores = _sample_scores(board=boards[witness], root_moves=[retry, other], engine=engine, limit=limit, multipv=2)
+    if (
+        len(scores) < 2
+        or scores[retry] > _MATE_SCORE / 2
+        or scores[other] < -_MATE_SCORE / 2
+        or scores[retry] - scores[other] > PIECE_VALUES[chess.PAWN]
+    ):
+        return plan
+    return (plan[0], plan[2], plan[1], *plan[3:])
 
 
 def _escort_last_pawn(

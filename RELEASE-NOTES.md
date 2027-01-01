@@ -1,5 +1,17 @@
 # Release Notes
 
+## 1.21.0 — Check a speculative capture after a blocked slide
+
+- Keep the first rook or queen attempt. If just one of several
+  remaining positions predicts a valuable capture on the shorter
+  route, check whether the next planned move works more often.
+- Require a favorable Stockfish line on a different position and
+  compare both retries directly where the capture works. A hidden
+  defender may otherwise turn the apparent prize into a lost rook.
+- Spend at most one spare comparison within the existing time
+  allowance. A favorable capture can still be delayed. No new
+  dependency, configuration or deployment changes.
+
 ## 1.20.0 — Give the last pawn king support before a risky promotion
 
 - After pushing the last pawn, use Stockfish's existing comparisons
