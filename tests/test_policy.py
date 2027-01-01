@@ -414,6 +414,103 @@ def test_uci_compares_the_mating_retry(mate_retry):
     assert ranked_actions(mate_retry, config=config)[0] == "f7g7"
 
 
+_BLOCKED_PROMOTION = "R7/P7/2p2pk1/8/8/8/8/7K w - - 0 1"
+
+
+@pytest.mark.parametrize("white", [True, False])
+def test_promotion_blockers_are_friendly_non_kings(white):
+    from stockfish_bot.policy import _promotion_blockers
+
+    # Only the rook on a8 blocks our pawn. The king on c8 must not be
+    # encouraged to step aside, nor does the opposing h-pawn count.
+    board = chess.Board("R1K4R/P1P4p/8/8/6k1/8/8/8 w - - 0 1")
+    if not white:
+        board = board.mirror()
+    assert board.is_valid()
+    assert _promotion_blockers(board, white) == (chess.BB_A8 if white else chess.BB_A1)
+
+
+@pytest.mark.parametrize(
+    "fen, move, reply, safe",
+    [
+        (_BLOCKED_PROMOTION, "a8d8", "g6f5", True),
+        (_BLOCKED_PROMOTION, "a8d8", "g6e4", False),  # Illegal reply.
+        ("R7/P7/2n3k1/8/8/8/8/7K w - - 0 1", "a8d8", "c6d8", False),  # Blocker taken.
+        ("R7/P7/1b4k1/8/8/8/8/7K w - - 0 1", "a8d8", "b6a7", False),  # Pawn taken.
+        ("R7/P7/1n4k1/8/8/8/8/7K w - - 0 1", "a8d8", "g6f5", False),  # Knight takes queen.
+        ("R7/P7/2k1K3/8/8/8/8/8 w - - 0 1", "a8b8", "c6c7", False),  # Stalemate.
+    ],
+)
+def test_opening_a_promotion_tests_the_actual_continuation(fen, move, reply, safe):
+    from stockfish_bot.policy import _opens_promotion
+
+    board = chess.Board(fen)
+    root = chess.Move.from_uci(move)
+    assert board.is_valid() and board.is_legal(root)
+    assert _opens_promotion(board, root, chess.Move.from_uci(reply)) is safe
+    assert board.fen() == fen and not board.move_stack
+
+
+@pytest.mark.parametrize(
+    "seconds, gap, continuation, first",
+    [
+        (60, 5, "legal", "a8d8"),
+        (60, 5, "missing", "h1g1"),
+        (60, 5, "invalid", "h1g1"),
+        (60, 30, "legal", "h1g1"),
+        (5, 5, "legal", "h1g1"),
+    ],
+)
+def test_promotion_clearance_uses_the_initial_engine_response(seconds, gap, continuation, first):
+    calls = []
+
+    class ReplyEngine(FakeEngine):
+        def analyse(self, board, limit, *, root_moves, multipv):
+            calls.append(limit.time)
+            lines = super().analyse(board, limit, root_moves=root_moves, multipv=multipv)
+            if continuation != "missing":
+                for line in lines:
+                    line["pv"].append(chess.Move.from_uci("g6f5") if continuation == "legal" else None)
+            return lines
+
+    belief = BeliefState(
+        color=chess.WHITE,
+        visible_fen="R7/P7/8/8/8/8/8/7K w - - 0 1",
+        positions=(_BLOCKED_PROMOTION,),
+        legal_actions=("a8d8", "h1g1"),
+        seconds_left=seconds,
+        ruleset="cincinnati",
+    )
+    engine = ReplyEngine({"h1g1": gap, "a8d8": 0})
+    order = ranked_actions(belief, engine_factory=lambda _: engine)
+    assert order[0] == first
+    assert set(order) == set(belief.legal_actions)
+    assert calls == [0.05]
+
+
+@pytest.mark.skipif(not shutil.which("stockfish"), reason="local Stockfish binary required")
+@pytest.mark.parametrize("white", [True, False])
+def test_uci_supplies_a_reply_after_the_rook_clears_the_square(white):
+    from stockfish_bot.policy import _opens_promotion, _sample_scores
+
+    board = chess.Board(_BLOCKED_PROMOTION)
+    if not white:
+        board = board.mirror()
+    moves = [chess.Move.from_uci(u) for u in (("a8d8", "a8e8") if white else ("a1d1", "a1e1"))]
+    replies = {}
+    with chess.engine.SimpleEngine.popen_uci("stockfish") as engine:
+        scores = _sample_scores(
+            board=board,
+            root_moves=moves,
+            engine=engine,
+            limit=chess.engine.Limit(depth=6),
+            multipv=2,
+            replies=replies,
+        )
+    assert set(scores) == set(moves)
+    assert replies and all(_opens_promotion(board, move, reply) for move, reply in replies.items())
+
+
 def test_mate_threat_outside_engine_sample_beats_a_speculative_pawn_capture():
     from stockfish_bot.policy import _mate_threats
 
