@@ -374,6 +374,14 @@ def ranked_actions_with_engine(
             plan = _review_blocked_raid(engine, second, plan, outcome_boards, reviews, outcomes)
         if (
             quiet
+            and visible.rooks
+            and visible.occupied.bit_count() > 2
+            and len(reviews) == samples >= 2
+            and not (mate_roots or urgent_defense or (last and last.pawn_capture_available))
+        ):
+            plan = _guard_rook_raid(belief.positions, plan, reviews, outcomes)
+        if (
+            quiet
             and visible.occupied.bit_count() == 2
             and (visible.queens or visible.rooks)
             and len(reviews) == samples >= 2
@@ -414,6 +422,84 @@ def ranked_actions_with_engine(
             and 2 * sum(move in lines and lines[move] > 1 - _MATE_SCORE for lines in evasions) > len(evasions)
         }
         plan = _flight_retries(plan, outcomes, flights, preferred)
+    return plan
+
+
+def _landing_balance(board: chess.Board, move: chess.Move) -> float | None:
+    """Immediate exchange on the landing square, excluding terminal positions."""
+    gain = _material_gain(board, move)
+    after = board.copy(stack=False)
+    after.push(move)
+    if not any(after.generate_legal_moves()):
+        return None
+    replies = after.generate_legal_captures(to_mask=chess.BB_SQUARES[move.to_square])
+    cost = max((_reply_gain(after, reply) for reply in replies), default=0)
+    return gain - max(0, cost)
+
+
+def _guard_rook_raid(
+    positions: Sequence[str],
+    plan: tuple[str, ...],
+    reviews: Sequence[tuple[int, chess.Board, dict[chess.Move, float]]],
+    outcomes: Sequence[Mapping[str, tuple[float, float | None]]],
+) -> tuple[str, ...]:
+    """Check a speculative back-rank capture against the remaining positions."""
+    pending = list(reviews)
+    for index, uci in enumerate(plan):
+        if len(pending) < 2:
+            return plan
+        raid = chess.Move.from_uci(uci)
+        legal = [(board, lines) for i, board, lines in pending if uci in outcomes[i]]
+        scored = [(board, lines) for board, lines in legal if raid in lines]
+        if any(
+            board.piece_type_at(raid.from_square) == chess.ROOK
+            and chess.square_rank(raid.to_square) == (7 if board.turn else 0)
+            and board.is_capture(raid)
+            for board, _ in scored
+        ):
+            break
+        pending = [row for row in pending if uci not in outcomes[row[0]]]
+    else:
+        return plan
+
+    if any(_material_gain(board, raid) >= PIECE_VALUES[chess.ROOK] for board, _ in legal):
+        return plan
+    if any(lines[raid] > _MATE_SCORE / 2 for _, lines in scored):
+        return plan
+
+    # Compare actual MultiPV lines within each search. Give up at most
+    # the apparent prize, so on an empty square the alternative must tie or win.
+    gaps = {}
+    for move in scored[0][1]:
+        if move == raid or any(move not in lines or lines[move] < -_MATE_SCORE / 2 for _, lines in scored):
+            continue
+        if all(lines[raid] - lines[move] <= _material_gain(board, raid) for board, lines in scored):
+            gaps[move] = max(lines[raid] - lines[move] for _, lines in scored)
+    if not gaps:
+        return plan
+
+    # Price a retry only where all earlier probes failed. Distinct
+    # placements must show at least two outright losses of the rook.
+    prefix = list(map(chess.Move.from_uci, plan[:index]))
+    pool = {}
+    for fen in positions:
+        board = chess.Board(fen)
+        if not any(board.is_legal(move) for move in prefix):
+            pool[board.board_fen()] = board
+    routes = {key for key, board in pool.items() if board.is_legal(raid)}
+    balances = [_landing_balance(pool[key], raid) for key in routes]
+    if None in balances or sum(balances) >= 0 or balances.count(-PIECE_VALUES[chess.ROOK]) < 2:
+        return plan
+
+    # Prefer the smallest worst engine deficit. Require coverage of every
+    # rook route and reject a hanging piece even where the rook would fail.
+    for move in sorted(gaps, key=gaps.get):
+        values = {key: _landing_balance(board, move) for key, board in pool.items() if board.is_legal(move)}
+        if any(value is None or value <= -PIECE_VALUES[chess.KNIGHT] for value in values.values()):
+            continue
+        if values.keys() >= routes and sum(values[key] for key in routes) >= sum(balances):
+            other = move.uci()
+            return (*plan[:index], other, *(u for u in plan[index:] if u != other))
     return plan
 
 
