@@ -1861,3 +1861,131 @@ def test_a_blocker_still_vetoes_mate_outside_an_intact_opening(opening_ply):
     positions = (*_SLIDER_MATES, _BLOCKED_MATE)
     move = chess.Move.from_uci("e7g7")
     assert not _mate_support(move, positions, require_all=False, opening_ply=opening_ply)
+
+
+def _blocked_slide(piece="Q", blocker="b5", king="g8"):
+    board = chess.Board(f"8/8/8/8/8/8/1{piece}6/7K w - - 0 1")
+    board.set_piece_at(chess.parse_square(king), chess.Piece(chess.KING, chess.BLACK))
+    board.set_piece_at(chess.parse_square(blocker), chess.Piece(chess.KNIGHT, chess.BLACK))
+    assert board.is_valid() and not board.is_check()
+    return board
+
+
+_SLIDE_PLAN = ("b2b7", "b2b3", "b2b4", "b2b5", "b2e2")
+
+
+@pytest.mark.parametrize("piece", ["Q", "R"])
+def test_last_blocker_review_tries_the_farthest_safe_capture_first(piece):
+    from stockfish_bot.policy import _last_blocker_retry
+
+    boards = [_blocked_slide(piece, square) for square in ("b4", "d7", "b5")]
+    plan = _SLIDE_PLAN
+
+    class Compare(FakeEngine):
+        def analyse(self, board, limit, *, root_moves, multipv):
+            assert board.fen() == boards[-1].fen()
+            assert {move.uci() for move in root_moves} == {"b2b3", "b2b5"}
+            assert multipv == 2 and limit.time == 0.015
+            return super().analyse(board, limit, root_moves=root_moves, multipv=multipv)
+
+    engine = Compare({"b2b5": 500, "b2b3": 100})
+    order = _last_blocker_retry(engine, chess.engine.Limit(time=0.015), [b.fen() for b in boards], plan)
+    assert order == ("b2b7", "b2b5", "b2b3", "b2b4", "b2e2")
+    # A nearer blocker still reaches the original retry after two refusals.
+    assert [next(u for u in order if b.is_legal(chess.Move.from_uci(u))) for b in boards] == ["b2b3", "b2b7", "b2b5"]
+
+
+@pytest.mark.parametrize("score,prior", [(499, 100), (0, -800), (-50, -750)])
+def test_last_blocker_needs_a_winning_score_and_a_clear_engine_preference(score, prior):
+    from stockfish_bot.policy import _last_blocker_retry
+
+    engine = FakeEngine({"b2b5": score, "b2b3": prior})
+    assert _last_blocker_retry(engine, chess.engine.Limit(depth=4), [_blocked_slide().fen()], _SLIDE_PLAN) == _SLIDE_PLAN
+
+
+def test_last_blocker_needs_both_uci_scores():
+    from stockfish_bot.policy import _last_blocker_retry
+
+    class Incomplete(FakeEngine):
+        def analyse(self, board, limit, *, root_moves, multipv):
+            return super().analyse(board, limit, root_moves=root_moves, multipv=1)
+
+    engine = Incomplete({"b2b5": 900})
+    assert _last_blocker_retry(engine, chess.engine.Limit(depth=4), [_blocked_slide().fen()], _SLIDE_PLAN) == _SLIDE_PLAN
+
+
+@pytest.mark.parametrize("blocker", ["b5", "b4", "d7"])
+def test_last_blocker_keeps_all_possible_enemy_king_defenders(blocker):
+    from stockfish_bot.policy import _last_blocker_retry
+
+    # Even when b2b7 succeeds in this position, its king location can
+    # still be right. Pairing that king with the blocker would lose the rook.
+    defended = _blocked_slide("R", blocker, "c5")
+    positions = (_blocked_slide("R").fen(), defended.fen())
+    assert _last_blocker_retry(None, chess.engine.Limit(depth=4), positions, _SLIDE_PLAN) == _SLIDE_PLAN
+
+
+def test_last_blocker_rejects_a_capture_that_stalemates():
+    from stockfish_bot.policy import _last_blocker_retry
+
+    board = chess.Board("k7/8/1nK5/8/8/8/1Q6/8 w - - 0 1")
+    assert board.is_valid()
+    plan = ("b2b7", "b2b3", "b2b6")
+    assert _last_blocker_retry(None, chess.engine.Limit(depth=4), [board.fen()], plan) == plan
+    board.push_uci("b2b6")
+    assert board.is_stalemate()
+
+
+@pytest.mark.parametrize(
+    "clock,samples,enemy_count,announced,review",
+    [
+        (10, 4, 2, False, True),
+        (5, 4, 2, False, False),
+        (10, 2, 2, False, False),
+        (10, 4, 3, False, False),
+        (10, 4, 2, True, False),
+    ],
+)
+def test_last_blocker_review_uses_only_a_reserved_search(monkeypatch, clock, samples, enemy_count, announced, review):
+    from stockfish_bot.evidence import Event
+
+    calls = []
+
+    class CountedEngine(FakeEngine):
+        def analyse(self, board, limit, *, root_moves, multipv):
+            calls.append(limit.time)
+            return super().analyse(board, limit, root_moves=root_moves, multipv=multipv)
+
+    belief = BeliefState(
+        color=chess.WHITE,
+        visible_fen="8/8/8/8/8/8/1Q6/7K w - - 0 1",
+        legal_actions=_SLIDE_PLAN,
+        positions=tuple(_blocked_slide(blocker=sq).fen() for sq in ("b5", "d7", "e7", "f7")),
+        seconds_left=clock,
+        material_summary={"black": {"pieces_remaining": enemy_count}},
+        events=(Event(False, capture_square=chess.A2 if announced else None),),
+    )
+    # Hold the first pass constant and observe the budget left for its retry.
+    monkeypatch.setattr("stockfish_bot.policy._attempt_plan", lambda *args, **kwargs: _SLIDE_PLAN)
+    config = StockfishConfig(multipv=2, sample_count=samples, random_seed=21)
+    engine = CountedEngine({"b2b7": 1200, "b2b3": 300, "b2b5": 800})
+    order = ranked_actions(belief, config=config, engine_factory=lambda _: engine)
+    assert order[0] == "b2b7" and order[1] == ("b2b5" if review else "b2b3")
+    expected = [0.05] * 2 if clock < 10 else [0.035] * samples
+    assert calls == pytest.approx(expected + ([0.015] if review else []))
+
+
+@pytest.mark.skipif(not shutil.which("stockfish"), reason="local Stockfish binary required")
+@pytest.mark.parametrize("white", [True, False])
+def test_stockfish_prefers_taking_the_last_rook_to_stopping_in_its_path(white):
+    from stockfish_bot.policy import _last_blocker_retry
+
+    board = _blocked_slide("R")
+    board.set_piece_at(chess.B5, chess.Piece(chess.ROOK, chess.BLACK))
+    if not white:
+        board = board.mirror()
+    plan = ("b2b7", "b2b3", "b2b5") if white else ("b7b2", "b7b6", "b7b4")
+    assert not board.is_legal(chess.Move.from_uci(plan[0]))
+    with chess.engine.SimpleEngine.popen_uci("stockfish") as engine:
+        order = _last_blocker_retry(engine, chess.engine.Limit(depth=6), [board.fen()], plan)
+    assert order == (plan[0], plan[2], plan[1])

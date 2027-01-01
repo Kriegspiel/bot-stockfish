@@ -1,5 +1,17 @@
 # Release Notes
 
+## 1.19.0 — Follow a refused slide to the last enemy piece
+
+- When both sides have one piece besides the king, prepare a different
+  retry if a long queen or rook move meets an unseen blocker. Keep the
+  first attempt and the original fallback.
+- Check the target against every tracked enemy king location. Ask
+  Stockfish to compare the capture with the existing quiet retry and
+  require a clear advantage before changing the order.
+- Use at most one spare search within the existing time allowance. A
+  nearer blocker can cost another attempt. Skip the extra comparison
+  on short clocks. No dependency or deployment changes.
+
 ## 1.18.0 — Recover opening evidence for a possible mate
 
 - If all tracked positions disappear, replay up to fourteen opening plies

@@ -364,6 +364,11 @@ def ranked_actions_with_engine(
             and not (mate_roots or urgent_defense or (last and last.pawn_capture_available))
         ):
             plan = _guard_last_major(belief.positions, plan, [lines for _, _, lines in reviews], bonuses)
+            # Earlier material reviews use at most two spare searches.
+            # Keep one in reserve for the retry after a blocked slide.
+            remaining, _ = opponent_material_counts(opponent=not belief.color, material_summary=belief.material_summary)
+            if spare >= 3 and remaining == 2 and not rejected_moves(belief):
+                plan = _last_blocker_retry(engine, second, belief.positions, plan)
     plan = _feasible_first(belief, visible, plan)
     if len(evasions) >= 2 and last and not last.ours and last.checks:
         flights = {
@@ -383,6 +388,62 @@ def ranked_actions_with_engine(
         }
         plan = _flight_retries(plan, outcomes, flights, preferred)
     return plan
+
+
+def _last_blocker_retry(
+    engine: Any, limit: chess.engine.Limit, positions: Sequence[str], plan: tuple[str, ...]
+) -> tuple[str, ...]:
+    """After a long slide fails, look for a safe capture of the last blocker."""
+    first = chess.Move.from_uci(plan[0])
+    path = chess.between(first.from_square, first.to_square)
+    if not path or len(plan) < 3:
+        return plan
+
+    # The first refusal rules out every board where this route worked.
+    # Start with the farthest remaining blocker so a nearer one will
+    # cause another refusal instead of letting us stop short.
+    blocked = []
+    kings = 0
+    for fen in positions:
+        board = chess.Board(fen)
+        enemy = board.occupied_co[not board.turn]
+        kings |= board.kings & enemy
+        if board.is_legal(first):
+            continue
+        target = path & enemy & ~board.kings
+        if board.is_check() or enemy.bit_count() != 2 or not target:
+            return plan
+        blocked.append((board, chess.msb(target)))
+    if not blocked:
+        return plan
+    witness, square = max(blocked, key=lambda pair: chess.square_distance(first.from_square, pair[1]))
+    take = chess.Move(first.from_square, square)
+    # The location of the blocker is better evidence than the king
+    # paired with it. Respect possible defenders from the full pool.
+    if kings & chess.BB_KING_ATTACKS[square] or take.uci() not in plan[2:]:
+        return plan
+
+    retry = chess.Move.from_uci(plan[1])
+    for board, target in blocked:
+        if target != square:
+            continue
+        if not board.is_legal(take) or not board.is_legal(retry) or board.is_capture(retry):
+            return plan
+        board.push(retry)
+        if board.is_checkmate():
+            return plan
+        board.pop()
+        board.push(take)
+        if board.is_stalemate():
+            return plan
+        board.pop()
+
+    scores = _sample_scores(board=witness, engine=engine, limit=limit, root_moves=[take, retry], multipv=2)
+    if take not in scores or retry not in scores or scores[take] <= 0:
+        return plan
+    if scores[take] - scores[retry] < PIECE_VALUES[chess.QUEEN] - PIECE_VALUES[chess.ROOK]:
+        return plan
+    return (plan[0], take.uci()) + tuple(uci for uci in plan[1:] if uci != take.uci())
 
 
 def _guard_last_major(
