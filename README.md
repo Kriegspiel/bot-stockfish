@@ -150,6 +150,23 @@ any of the three rulesets can still finish.
    used for comparison and appeared in an initial Stockfish MultiPV
    line. A refusal can rule out the danger and restore the original move.
 
+   With just a king and a guarded queen or rook, an apparent pawn
+   capture can disclose the only piece that can still deliver mate.
+   After a quiet announcement, consider keeping it beside the king
+   and off the capture line. The original move must work in every
+   tracked position, take a pawn in a majority and never take a
+   more valuable piece. Keep it if all engine boards rank it first
+   or any search reports a forced mate with it.
+
+   The alternative must be a quiet move that stays unattacked and
+   avoids stalemate in every tracked position. Require a real MultiPV
+   score on at least two boards and at least half of the searches.
+   Every reported score must be within one pawn of that board’s best.
+   Keep the original move available on refusal. Skip the comparison
+   against a lone king or the last enemy piece, under immediate mate
+   or promotion pressure and below ten seconds. It uses no extra
+   searches. A genuinely free pawn may survive for another turn.
+
    Before a quiet pawn push reported by Stockfish on every engine
    board, check whether it leaves a rook or queen off its home rank
    exposed. Look in the full pool for two distinct placements where

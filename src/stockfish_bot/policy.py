@@ -350,6 +350,14 @@ def ranked_actions_with_engine(
                 # A single-board raid needs a replacement that works
                 # wherever the original speculative move was legal.
                 plan = _attempt_plan(fallback, outcomes, bonuses, config.weights.retry, probes=probes)
+        if (
+            quiet
+            and visible.occupied.bit_count() == 2
+            and (visible.queens or visible.rooks)
+            and len(reviews) == samples >= 2
+            and not (mate_roots or urgent_defense or (last and last.pawn_capture_available))
+        ):
+            plan = _guard_last_major(belief.positions, plan, [lines for _, _, lines in reviews], bonuses)
     plan = _feasible_first(belief, visible, plan)
     if len(evasions) >= 2 and last and not last.ours and last.checks:
         flights = {
@@ -369,6 +377,73 @@ def ranked_actions_with_engine(
         }
         plan = _flight_retries(plan, outcomes, flights, preferred)
     return plan
+
+
+def _guard_last_major(
+    positions: Sequence[str],
+    plan: tuple[str, ...],
+    lines: Sequence[Mapping[chess.Move, float]],
+    bonuses: Mapping[str, float],
+) -> tuple[str, ...]:
+    """Keep our only major close to the king instead of chasing an inferred pawn."""
+    take = chess.Move.from_uci(plan[0])
+    if all(row.get(take) == max(row.values()) for row in lines) or any(
+        row.get(take, 0) > _MATE_SCORE / 2 for row in lines
+    ):
+        return plan
+    boards = [chess.Board(fen) for fen in positions]
+    us = boards[0].turn
+    guard = chess.BB_KING_ATTACKS[boards[0].king(us)]
+    if not guard & chess.BB_SQUARES[take.from_square] or guard & chess.BB_SQUARES[take.to_square]:
+        return plan
+
+    # A hidden defender can cost all our mating material even when the
+    # reconstructed positions agree on the target. Preserve bigger prizes,
+    # immediate promotion defenses and any mate with the planned move.
+    pawns = 0
+    for board in boards:
+        enemy = board.occupied_co[not us]
+        if (
+            not board.is_legal(take)
+            or enemy.bit_count() <= 2
+            or enemy & board.pawns & (chess.BB_RANK_2 if us else chess.BB_RANK_7)
+            or board.piece_type_at(take.to_square) not in (None, chess.PAWN)
+        ):
+            return plan
+        pawns += board.is_capture(take)
+        board.push(take)
+        if board.is_checkmate():
+            return plan
+        board.pop()
+    if 2 * pawns <= len(boards):
+        return plan
+
+    # Move off the contested line. Count only actual MultiPV scores,
+    # comparing each with its own search. Missing roots get no vote.
+    guard &= ~chess.ray(take.from_square, take.to_square)
+    best = None
+    for uci in plan[1:]:
+        move = chess.Move.from_uci(uci)
+        if bonuses[uci] < 0 or move.from_square != take.from_square or not guard & chess.BB_SQUARES[move.to_square]:
+            continue
+        deficits = [max(row.values()) - row[move] for row in lines if move in row]
+        if len(deficits) < 2 or 2 * len(deficits) < len(lines) or max(deficits) > PIECE_VALUES[chess.PAWN]:
+            continue
+        for board in boards:
+            if not board.is_legal(move) or board.is_capture(move):
+                break
+            board.push(move)
+            unsafe = board.is_attacked_by(board.turn, move.to_square) or board.is_stalemate()
+            board.pop()
+            if unsafe:
+                break
+        else:
+            key = (len(deficits), -sum(deficits))
+            if best is None or key > best[0]:
+                best = (key, uci)
+    if best is None:
+        return plan
+    return (best[1],) + tuple(uci for uci in plan if uci != best[1])
 
 
 def _flight_retries(
