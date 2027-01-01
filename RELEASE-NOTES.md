@@ -1,5 +1,18 @@
 # Release Notes
 
+## 1.15.0 — Check for an exposed rook or queen before pushing a pawn
+
+- Look for the same legal capture on two distinct positions in the
+  player’s pool. Review only a rook or queen off its home rank and a
+  quiet pawn push reported on every engine board.
+- Require a safe route on both review boards and no increase in the
+  frequency of major losses in the tactical sample. Change the first
+  attempt only when Stockfish favors the same escape on both boards
+  by at least 400 centipawns. Keep the existing plan for retries.
+- Use at most two unused review slots. The clock limits, fallback,
+  dependencies and checkpoint format are unchanged. Use fresh tuning
+  state for this version.
+
 ## 1.14.0 — Check rook moves against pawn and king captures
 
 - When all samples allow a rook move and a Stockfish line predicts a

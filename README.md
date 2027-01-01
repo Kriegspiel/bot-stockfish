@@ -133,6 +133,25 @@ any of the three rulesets can still finish.
    used for comparison and appeared in an initial Stockfish MultiPV
    line. A refusal can rule out the danger and restore the original move.
 
+   Before a quiet pawn push reported by Stockfish on every engine
+   board, check whether it leaves a rook or queen off its home rank
+   exposed. Look in the full pool for two distinct placements where
+   the same enemy piece type can make the same capture for a net gain
+   of at least 400 centipawns. Review one threat, preferring pawn
+   attacks and then higher gains.
+
+   Both the push and the escape must be legal throughout the tactical
+   sample. The escape must leave the piece unattacked on the two
+   review boards and must not increase the number of sampled positions
+   with a net loss of at least 400 centipawns on that piece. Consider
+   safe escapes even outside the original MultiPV lines. Ask Stockfish
+   to compare all of them with the push on both boards. Require complete
+   results within the configured MultiPV width and the same winning
+   move by at least 400 centipawns on both. Keep the old plan after
+   a refusal. Skip this check after a check, a capture or a positive pawn
+   call, during a mate or promotion defense, or when an earlier review
+   changed the plan or the initial search reported mate in one.
+
    When an enemy pawn one move from promotion gives check or follows
    the recent capture route, test each legal defense against immediate
    queen promotions on those samples. Account for captures, counterchecks
@@ -193,7 +212,7 @@ the board's budget for a second search. If the first planned attempt that
 would succeed there has no reported score, Stockfish compares it directly
 with that board's best move. A larger measured loss can change the plan
 once. After any mating retry comparisons, two remaining review slots
-can check one risky rook or queen move, including on a board outside
+can check one threat to a rook or queen, including on a board outside
 the initial engine sample. The review requires MultiPV of at least
 two and a per-board budget of at least 20 ms or a fixed-depth search.
 Below ten seconds on the clock, Stockfish uses one pass.
