@@ -121,6 +121,18 @@ any of the three rulesets can still finish.
    A pawn capture call in Cincinnati only says a pawn can capture
    somewhere. It does not confirm a target for a rook or queen.
 
+   When every sample permits the same rook move and an initial Stockfish
+   line shows it capturing a piece, the destination could still be empty.
+   Outside check, with no capture announced, look for two distinct
+   placements where the opponent can take the rook on a previously
+   empty square. At least one capture must be by a pawn or king.
+   On that board, ask Stockfish to find an
+   alternative and compare it with the proposed rook move. Apply the
+   same 400-centipawn threshold and 450-centipawn cap. Change the first
+   attempt only if the new route moves that rook, works on the board
+   used for comparison and appeared in an initial Stockfish MultiPV
+   line. A refusal can rule out the danger and restore the original move.
+
    When an enemy pawn one move from promotion gives check or follows
    the recent capture route, test each legal defense against immediate
    queen promotions on those samples. Account for captures, counterchecks
@@ -181,7 +193,7 @@ the board's budget for a second search. If the first planned attempt that
 would succeed there has no reported score, Stockfish compares it directly
 with that board's best move. A larger measured loss can change the plan
 once. After any mating retry comparisons, two remaining review slots
-can check one risky capture, including on a board outside
+can check one risky rook or queen move, including on a board outside
 the initial engine sample. The review requires MultiPV of at least
 two and a per-board budget of at least 20 ms or a fixed-depth search.
 Below ten seconds on the clock, Stockfish uses one pass.

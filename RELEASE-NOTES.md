@@ -1,5 +1,19 @@
 # Release Notes
 
+## 1.14.0 — Check rook moves against pawn and king captures
+
+- When all samples allow a rook move and a Stockfish line predicts a
+  capture, check for two distinct positions where the rook would land
+  on an empty square and the opponent could take it.
+  Ask Stockfish to compare moves on a board with a legal pawn or king
+  capture. Skip this review after an announced check or capture.
+- Require a loss of at least 400 centipawns. The replacement must move
+  the same rook, work on the board used for comparison and appear in
+  the initial Stockfish analysis. A hidden blocker can still force a retry.
+- Spend only two unused review slots. The time limit, short-clock
+  fallback, dependencies and checkpoint format are unchanged. Use fresh
+  tuning state for this version.
+
 ## 1.13.0 — Order king escapes after refusals
 
 - When refusals in check rule out every sampled position, prefer a
