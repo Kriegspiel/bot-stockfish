@@ -1803,3 +1803,61 @@ def test_stockfish_supports_guarded_move_when_a_king_can_retake(piece):
                 )
             )
     assert _guard_last_major(positions, plan, lines, dict.fromkeys(plan, 0)) == ("c3d3", "c3c5")
+
+
+# Qg7 mates on two different boards. A hidden rook can instead block
+# the path from e7, in which case the next attempt must stay available.
+_SLIDER_MATES = (_MATE_A.replace("2Q2", "1Q3"), _MATE_B.replace("2Q2", "1Q3"))
+_BLOCKED_MATE = "7k/ppp1Qr2/7B/8/8/1K6/8/8 w - - 0 1"
+
+
+@pytest.mark.parametrize(
+    "other,require_all,expected",
+    [
+        ((_BLOCKED_MATE,), False, 2),
+        ((_BLOCKED_MATE,), True, 0),
+        ((_BLOCKED_MATE, _BLOCKED_MATE.replace("ppp1", "1pp1")), False, 0),
+        ((_BLOCKED_MATE.replace("/8/1K6/", "/3n4/1K6/"),), False, 0),
+    ],
+)
+def test_hidden_blocker_counts_against_mate_majority(other, require_all, expected):
+    from stockfish_bot.policy import _mate_support
+
+    positions = (*_SLIDER_MATES, *other)
+    assert all(chess.Board(fen).is_valid() for fen in positions)
+    move = chess.Move.from_uci("e7g7")
+    assert _mate_support(move, positions, require_all=require_all, opening_ply=0) == expected
+
+
+@pytest.mark.skipif(not shutil.which("stockfish"), reason="local Stockfish binary required")
+@pytest.mark.parametrize("white", [True, False])
+def test_stockfish_mate_probe_preserves_the_blocked_boards_reply(white):
+    boards = [chess.Board(fen) for fen in (*_SLIDER_MATES, _BLOCKED_MATE)]
+    visible = chess.Board("8/4Q3/7B/8/8/1K6/8/8 w - - 0 1")
+    if not white:
+        boards = [board.mirror() for board in boards]
+        visible = visible.mirror()
+    mate, quiet = ("e7g7", "e7e5") if white else ("e2g2", "e2e4")
+    for board in boards:
+        board.fullmove_number = 6
+    belief = BeliefState(
+        color=white,
+        ply=boards[0].ply() + 1,
+        visible_fen=visible.fen(),
+        legal_actions=(quiet, mate),
+        positions=tuple(board.fen() for board in boards),
+        ruleset="cincinnati",
+    )
+    assert not boards[-1].is_legal(chess.Move.from_uci(mate))
+    assert boards[-1].is_legal(chess.Move.from_uci(quiet))
+    config = StockfishConfig(stockfish_path="stockfish", time_limit_seconds=0, depth=4)
+    assert ranked_actions(belief, config=config) == (mate, quiet)
+
+
+@pytest.mark.parametrize("opening_ply", [None, 12])
+def test_a_blocker_still_vetoes_mate_outside_an_intact_opening(opening_ply):
+    from stockfish_bot.policy import _mate_support
+
+    positions = (*_SLIDER_MATES, _BLOCKED_MATE)
+    move = chess.Move.from_uci("e7g7")
+    assert not _mate_support(move, positions, require_all=False, opening_ply=opening_ply)

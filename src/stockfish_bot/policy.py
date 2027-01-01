@@ -21,6 +21,7 @@ from stockfish_bot.belief import (
 from stockfish_bot.endgame import king_mobility_scores, rank_lone_king
 from stockfish_bot.evidence import check_direction
 from stockfish_bot.positions import (
+    OPENING_PLIES,
     latest_move,
     rejected_moves,
     runner_square,
@@ -219,7 +220,12 @@ def ranked_actions_with_engine(
     for move in mate_roots:
         # A pawn call guarantees a capture opportunity. Require unanimity
         # before favoring a possible mate over that material.
-        support = _mate_support(move, belief.positions, require_all=bool(last and last.pawn_capture_available))
+        support = _mate_support(
+            move,
+            belief.positions,
+            require_all=bool(last and last.pawn_capture_available),
+            opening_ply=belief.ply - 1 if 1 < belief.ply <= OPENING_PLIES + 1 else None,
+        )
         if 2 * support > len(belief.positions):
             _credit_mate(move, outcome_boards, outcomes)
             confirmed = True
@@ -552,20 +558,40 @@ def _promotion_risks(
     return {uci: losses.get(uci, 0) / count for uci, count in counts.items()}
 
 
-def _mate_support(move: chess.Move, positions: Sequence[str], *, require_all: bool) -> int:
+def _mate_support(
+    move: chess.Move, positions: Sequence[str], *, require_all: bool, opening_ply: int | None = None
+) -> int:
     """Check a Stockfish mate in one against the entire player-view pool."""
     mates = 0
+    blocked = False
+    replayed = opening_ply is not None
     placements = set()
     for fen in positions:
         board = chess.Board(fen)
+        # A position rebuilt from the visible board starts its own
+        # move count. Restrict the exception to intact opening histories.
+        replayed = replayed and board.ply() == opening_ply
         if not board.is_legal(move):
-            return 0
+            # A hidden blocker costs a retry. Count it against a
+            # majority but never relax a pawn call or a check evasion.
+            if (
+                not replayed
+                or require_all
+                or board.is_check()
+                or board.piece_type_at(move.from_square) not in (chess.BISHOP, chess.ROOK, chess.QUEEN)
+                or not chess.between(move.from_square, move.to_square) & board.occupied
+            ):
+                return 0
+            blocked = True
+            continue
         board.push(move)
         if board.is_checkmate():
             mates += 1
             placements.add(board.board_fen())
         elif require_all or board.is_stalemate():
             return 0
+    if blocked and (not replayed or 2 * mates <= len(positions)):
+        return 0
     return mates if len(placements) >= 2 else 0
 
 
@@ -576,6 +602,8 @@ def _credit_mate(
     # there. Replace the exposure cost only on mating boards.
     uci = move.uci()
     for board, row in zip(boards, outcomes):
+        if uci not in row:
+            continue
         board.push(move)
         if board.is_checkmate():
             row[uci] = (_MATE_REWARD, row[uci][1])
