@@ -175,6 +175,22 @@ any of the three rulesets can still finish.
    or promotion pressure and below ten seconds. It uses no extra
    searches. A genuinely free pawn may survive for another turn.
 
+   When each side has just one piece besides the king, a refused queen
+   or rook slide can reveal the last enemy piece. Keep the first attempt.
+   On boards where it would fail, find the farthest plausible blocker
+   along its route. A closer blocker would cause another refusal, leaving
+   the original retry available.
+
+   Keep every possible enemy king location in mind, including those on
+   boards where the first move would work. Skip a target next to any of
+   those kings. Where the capture works, require a legal quiet retry for
+   comparison, preserve immediate mate and avoid stalemate. On one such
+   board ask Stockfish to compare both moves. Move the capture to second
+   place only with a positive score and a lead of at least 400 centipawns.
+   This requires a quiet announcement, no urgent defense, at least ten
+   seconds left or no reported clock, and a spare search after allowing
+   for earlier reviews. A missed king location can still cost the piece.
+
    Before a quiet pawn push reported by Stockfish on every engine
    board, check whether it leaves a rook or queen off its home rank
    exposed. Look in the full pool for two distinct placements where
