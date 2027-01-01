@@ -142,10 +142,21 @@ any of the three rulesets can still finish.
    analyzed. A diagonal check might come from a pawn, so the king may be
    able to retreat along the diagonal.
 
-   If the samples run out, return to the public fallback order and defer
-   moves that risk heavy material losses. In either order, prioritize
-   possible check evasions. After an enemy capture, defer straight pawn
-   pushes onto or through the announced square. Pawns can recapture
+   Once every sampled board has been ruled out, a checked king may
+   still have several escape attempts. Prefer an escape that Stockfish
+   scored on a strict majority of at least two engine boards, without
+   counting a line that allows mate on the next reply. A missing MultiPV
+   move gets no vote. Move that escape ahead of adjacent king steps only
+   when none of the tactical samples allowed them. Preserve the order
+   across interpositions, announced recaptures and steps on the checking
+   line. Even an unsupported step on a diagonal might take the checker.
+   This uses the initial searches and requires at least ten seconds when
+   the clock is known.
+
+   Otherwise keep the public fallback order after the samples run out
+   and defer moves that risk heavy material losses. In either order,
+   prioritize possible check evasions. After an enemy capture, defer
+   straight pawn pushes onto or through the announced square. Pawns can recapture
    diagonally, including with promotion. Outside check, defer longer moves
    along refused slider routes. All attempts come from the API list.
 4. With a rook or queen against a lone king, track possible king squares and

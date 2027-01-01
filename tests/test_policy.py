@@ -1007,6 +1007,148 @@ def test_refuted_king_plan_prefers_flight_without_changing_the_no_engine_fallbac
     assert short.index(probe) < short.index(flight)
 
 
+_CHECKED_FLIGHTS = (
+    "3r3k/8/5p2/8/3K4/8/8/8 w - - 0 1",
+    "3r2k1/8/5p2/8/3K4/8/8/8 w - - 0 1",
+)
+
+
+def _checked_flight_view():
+    from stockfish_bot.evidence import Event
+
+    # Both boards allow Ke4 and Kc3. The pawn guards e5, which the
+    # geometric fallback would otherwise try before c3.
+    return BeliefState(
+        color=chess.WHITE,
+        visible_fen="8/8/8/8/3K4/8/8/8 w - - 0 1",
+        legal_actions=("d4e4", "d4e5", "d4c3"),
+        positions=_CHECKED_FLIGHTS,
+        events=(Event(False, checks=("CHECK_FILE",)),),
+        seconds_left=60,
+    )
+
+
+@pytest.mark.parametrize(
+    "seconds, samples, report, prefer",
+    [
+        (60, 2, "both", True),
+        (10, 2, "both", True),
+        (5, 2, "both", False),
+        (60, 1, "both", False),
+        (60, 2, "one", False),
+        (60, 2, "mated", False),
+    ],
+)
+def test_flight_retry_requires_a_majority_of_reported_uci_lines(seconds, samples, report, prefer):
+    from dataclasses import replace
+
+    calls = []
+
+    class FlightEngine(FakeEngine):
+        def analyse(self, board, limit, *, root_moves, multipv):
+            calls.append(limit.time)
+            assert all(board.is_legal(move) for move in root_moves)
+            lines = super().analyse(board, limit, root_moves=root_moves, multipv=multipv)
+            if len(calls) == 2:
+                if report == "one":
+                    return lines[:1]
+                if report == "mated":
+                    lines[-1]["score"] = chess.engine.PovScore(chess.engine.Mate(-1), chess.WHITE)
+            return lines
+
+    belief = replace(_checked_flight_view(), seconds_left=seconds)
+    first, unsupported, escape = belief.legal_actions
+    assert fallback_ranked_actions(belief) == (first, unsupported, escape)
+    order = ranked_actions(
+        belief,
+        config=StockfishConfig(sample_count=samples),
+        engine_factory=lambda _: FlightEngine({first: 300}),
+    )
+    assert order == ((first, escape, unsupported) if prefer else (first, unsupported, escape))
+    assert calls == [0.05] * samples
+
+
+def test_king_can_still_try_an_announced_recapture_if_every_sample_guards_it():
+    from dataclasses import replace
+
+    from stockfish_bot.evidence import Event
+
+    event = Event(False, checks=("CHECK_FILE",), capture_square=chess.E5)
+    belief = replace(
+        _checked_flight_view(),
+        legal_actions=("d4e4", "d4e5", "d4e3"),
+        positions=("3r3k/8/5p2/4n3/3Kn3/8/8/8 w - - 0 1", "3r2k1/8/5p2/4n3/3Kn3/8/8/8 w - - 0 1"),
+        events=(event,),
+    )
+    first, capture, escape = belief.legal_actions
+    assert ranked_actions(belief, engine_factory=lambda _: FakeEngine({first: 300})) == (first, capture, escape)
+
+
+def test_unsupported_step_can_still_take_the_checker_on_a_diagonal():
+    from dataclasses import replace
+
+    from stockfish_bot.evidence import Event
+
+    belief = replace(
+        _checked_flight_view(),
+        events=(Event(False, checks=("CHECK_LONG_DIAGONAL",)),),
+        legal_actions=("d4e4", "d4e5", "d4c4"),
+        positions=("7k/8/5b2/8/3K4/8/8/8 w - - 0 1", "6k1/8/5b2/8/3K4/8/8/8 w - - 0 1"),
+    )
+    for fen in belief.positions:
+        board = chess.Board(fen)
+        assert board.is_check() and not board.is_legal(chess.Move.from_uci("d4e5"))
+    # An adjacent queen gives the same call as the distant bishop.
+    alternate = chess.Board("7k/8/8/4q3/3K4/8/8/8 w - - 0 1")
+    assert alternate.is_check() and alternate.is_legal(chess.Move.from_uci("d4e5"))
+    assert ranked_actions(belief, engine_factory=lambda _: FakeEngine({"d4e4": 300})) == belief.legal_actions
+
+
+@pytest.mark.parametrize("barrier", ["block", "recapture", "supported"])
+def test_king_retry_keeps_intervening_tactical_options_in_place(barrier):
+    from stockfish_bot.policy import _flight_retries
+
+    first, blind, escape = "d4e4", "d4e5", "d4c3"
+    middle = "b4d5" if barrier == "block" else "d4c4"
+    flights = {first, blind, escape}
+    if barrier == "supported":
+        flights.add(middle)
+    row = {u: (0, 0) for u in (first, middle, escape)}
+    plan = (first, blind, middle, escape)
+    assert _flight_retries(plan, [row], flights, {escape}) == plan
+
+
+def test_flight_retries_preserve_the_last_live_branch_and_stable_order():
+    from stockfish_bot.policy import _flight_retries
+
+    plan = ("d4e4", "d4e5", "d4c5", "d4d5", "d4c3", "d4c4")
+    rows = [{"d4e4": (0, 0), "d4c3": (0, 0)}, {"d4c5": (0, 0), "d4c4": (0, 0)}]
+    assert _flight_retries(plan, rows, set(plan), {"d4c5", "d4c3", "d4c4"}) == (
+        "d4e4", "d4e5", "d4c5", "d4c3", "d4c4", "d4d5",
+    )
+
+
+@pytest.mark.skipif(not shutil.which("stockfish"), reason="local Stockfish binary required")
+@pytest.mark.parametrize("white", [True, False])
+def test_real_uci_flight_retries_precede_an_unsupported_step(white):
+    from dataclasses import replace
+
+    belief = _checked_flight_view()
+    if not white:
+        belief = replace(
+            belief,
+            color=chess.BLACK,
+            visible_fen=chess.Board(belief.visible_fen).mirror().fen(),
+            positions=tuple(chess.Board(f).mirror().fen() for f in belief.positions),
+            legal_actions=("d5e5", "d5e4", "d5c6"),
+        )
+    first, unsupported, escape = belief.legal_actions
+    config = StockfishConfig(stockfish_path=shutil.which("stockfish"), random_seed=21, time_limit_seconds=0)
+    order = ranked_actions(belief, config=config)
+    assert set(order[:2]) == {first, escape}
+    assert order[-1] == unsupported
+
+
 def test_diagonal_pawn_check_still_allows_a_quiet_escape_along_the_diagonal():
     from stockfish_bot.evidence import Event
 
