@@ -1192,6 +1192,147 @@ def test_stockfish_can_save_a_major_piece_with_a_back_rank_mate(piece):
         assert _major_escape(engine, chess.engine.Limit(depth=6), positions, push, [escape], 2, samples) == "e3e8"
 
 
+_FILE_BLOCKED = "7k/6pp/8/8/3p4/8/3R4/6K1 w - - 0 1"
+_FILE_OPEN = "7k/6pp/8/8/p7/8/3R4/6K1 w - - 0 1"
+_LEFT_ATTACK = "7k/6pp/2p5/8/8/8/3R4/6K1 w - - 0 1"
+_RIGHT_ATTACK = "7k/6pp/4p3/8/8/8/3R4/6K1 w - - 0 1"
+
+
+@pytest.mark.parametrize(
+    "rule, seconds, pawn_call, expected, times",
+    [
+        ("berkeley", 60, False, "d2a2", [0.035] * 4 + [0.015] * 2),
+        ("cincinnati", 10, False, "d2a2", [0.035] * 4 + [0.015] * 2),
+        ("wild16", 60, False, "d2a2", [0.035] * 4 + [0.015] * 2),
+        ("wild16", 60, True, "d2d5", [0.035] * 4),
+        ("cincinnati", 5, False, "d2a2", [0.05] * 2),
+        ("berkeley", 2, False, "d2d5", []),
+    ],
+)
+def test_unscored_rook_route_uses_only_two_spare_searches(rule, seconds, pawn_call, expected, times):
+    from stockfish_bot.evidence import Event
+
+    calls = []
+
+    class ReviewEngine(FakeEngine):
+        def analyse(self, board, limit, *, root_moves, multipv):
+            assert all(board.is_legal(m) for m in root_moves)
+            if board.fen() == _FILE_BLOCKED:
+                # All four searches disagree on the best move. None can
+                # evaluate Rd5, which then wins the original ranking.
+                top = ("d2a2", "g1h1", "g1h2", "g1g2")[len(calls)]
+                self.scores = {"d2a2": 30, top: 600}
+            else:
+                assert multipv == 2
+                assert {m.uci() for m in root_moves} == {"d2a2", "d2d5"}
+                self.scores = {"d2a2": 500}
+            calls.append((board.fen(), limit.time))
+            return super().analyse(board, limit, root_moves=root_moves, multipv=multipv)
+
+    positions = [_FILE_OPEN] * 16
+    for i, fen in zip(random.Random(8).sample(range(16), 16), [_FILE_BLOCKED] * 4 + [_LEFT_ATTACK, _RIGHT_ATTACK]):
+        positions[i] = fen
+    belief = BeliefState(
+        chess.WHITE,
+        "8/8/8/8/8/8/3R4/6K1 w - - 0 1",
+        ("d2d5", "d2a2", "g1g2", "g1h1", "g1h2"),
+        positions=tuple(positions),
+        seconds_left=seconds,
+        events=(Event(False, has_pawn_capture=pawn_call),),
+        ruleset=rule,
+    )
+    config = StockfishConfig(random_seed=8, multipv=3)
+    order = ranked_actions(belief, config=config, engine_factory=lambda _: ReviewEngine({}))
+    assert order[0] == expected
+    assert sorted(order) == sorted(belief.legal_actions)
+    assert [t for _, t in calls] == pytest.approx(times)
+    if len(calls) > 4:
+        assert [fen for fen, _ in calls[4:]] == [_LEFT_ATTACK, _RIGHT_ATTACK]
+        assert order[1] == "d2d5"
+
+
+def _unscored_case(fens, plan, lines):
+    boards = [chess.Board(fen) for fen in fens]
+    assert all(board.is_valid() for board in boards)
+    rows = [{u: (0, None) for u in plan if board.is_legal(chess.Move.from_uci(u))} for board in boards]
+    scores = {chess.Move.from_uci(u): 0 for u in lines}
+    return [(0, boards[0], scores)], boards, rows, plan
+
+
+@pytest.mark.parametrize(
+    "second, expected",
+    [
+        ({"d2d5": 0, "d2a2": 400, "d2b2": 450}, "d2a2"),
+        ({"d2d5": 0, "d2a2": 399, "d2b2": 450}, "d2b2"),
+        ({"d2d5": 0, "d2a2": 399, "d2b2": 399}, "d2d5"),
+        (None, "d2d5"),
+    ],
+)
+def test_unscored_retry_compares_shortfalls_within_each_search(second, expected):
+    from stockfish_bot.policy import _review_unscored_major
+
+    class Comparison(FakeEngine):
+        def analyse(self, board, limit, *, root_moves, multipv):
+            assert len(root_moves) == multipv == 3
+            if board.pawns & chess.BB_E6:
+                if second is None:
+                    return []
+                self.scores = second
+            return super().analyse(board, limit, root_moves=root_moves, multipv=multipv)
+
+    # The concealed e2 pawn covers f1 in all three positions. Preserve
+    # the planned king probe before changing its fallback.
+    plan = ("g1f1", "d2d5", "d2a2", "d2b2")
+    fens = [fen.replace("3R4", "3Rp3") for fen in (_FILE_BLOCKED, _LEFT_ATTACK, _RIGHT_ATTACK)]
+    case = _unscored_case(fens, plan, ("d2a2", "d2b2"))
+    assert all("g1f1" not in row for row in case[2])
+    engine = Comparison({"d2d5": -1000, "d2a2": -200, "d2b2": -400})
+    result = _review_unscored_major(engine, chess.engine.Limit(depth=6), *case, 3)
+    assert result[:2] == ("g1f1", expected)
+    assert sorted(result) == sorted(plan)
+    assert [b.fen() for b in case[1]] == fens
+    assert not any(b.move_stack for b in case[1])
+
+
+@pytest.mark.parametrize(
+    "fens, plan, lines, width",
+    [
+        ([_FILE_BLOCKED, _LEFT_ATTACK, _LEFT_ATTACK], ("d2d5", "d2a2"), ("d2a2",), 2),
+        ([_FILE_BLOCKED, _LEFT_ATTACK, _FILE_OPEN], ("d2d5", "d2a2"), ("d2a2",), 2),
+        ([_FILE_OPEN, _LEFT_ATTACK, _RIGHT_ATTACK], ("d2d5", "d2a2"), ("d2a2",), 2),
+        ([_FILE_BLOCKED, _LEFT_ATTACK, _RIGHT_ATTACK], ("d2d5", "d2a2"), (), 2),
+        ([_FILE_BLOCKED, _LEFT_ATTACK, _RIGHT_ATTACK], ("d2d5", "g1f1"), ("g1f1",), 2),
+        ([_FILE_BLOCKED, _LEFT_ATTACK, _RIGHT_ATTACK], ("d2d5", "d2a2", "d2b2"), ("d2a2", "d2b2"), 2),
+        ([_FILE_BLOCKED, _LEFT_ATTACK, _RIGHT_ATTACK], ("d2d6", "d2d5", "d2a2"), ("d2a2",), 2),
+        # A pawn on b3 takes an apparently safe Ra2.
+        (
+            [_FILE_BLOCKED, _LEFT_ATTACK, _RIGHT_ATTACK, "7k/6pp/8/8/8/1p6/3R4/6K1 w - - 0 1"],
+            ("d2d5", "d2a2"),
+            ("d2a2",),
+            2,
+        ),
+    ],
+)
+def test_unscored_review_needs_two_surviving_threats_and_a_safe_reported_route(fens, plan, lines, width):
+    from stockfish_bot.policy import _review_unscored_major
+
+    case = _unscored_case(fens, plan, lines)
+    assert _review_unscored_major(None, chess.engine.Limit(depth=6), *case, width) is None
+    assert [b.fen() for b in case[1]] == fens
+
+
+@pytest.mark.skipif(not shutil.which("stockfish"), reason="local Stockfish binary required")
+@pytest.mark.parametrize("piece", ["R", "Q"])
+def test_stockfish_rejects_an_unscored_major_sacrifice(piece):
+    from stockfish_bot.policy import _review_unscored_major
+
+    fens = [fen.replace("R", piece) for fen in (_FILE_BLOCKED, _LEFT_ATTACK, _RIGHT_ATTACK)]
+    case = _unscored_case(fens, ("d2d5", "d2a2"), ("d2a2",))
+    with chess.engine.SimpleEngine.popen_uci("stockfish") as engine:
+        result = _review_unscored_major(engine, chess.engine.Limit(depth=6), *case, 2)
+    assert result == ("d2a2", "d2d5")
+
+
 def test_fallback_prefers_a_king_flight_to_an_unconfirmed_major_block():
     from dataclasses import replace
 

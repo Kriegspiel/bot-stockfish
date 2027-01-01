@@ -290,11 +290,23 @@ def ranked_actions_with_engine(
             and any(first in lines and board.is_capture(first) for _, board, lines in reviews)
         )
         quiet = not (last and (last.checks or last.capture_square is not None))
+        # Attempts before the first legal UCI move have no engine
+        # score, even when several tactical boards show a hanging major.
+        checked = None
+        if (
+            spare >= 2
+            and len(reviews) == samples
+            and not (changed or confirmed or urgent_defense)
+            and not (last and (last.checks or last.pawn_capture_available))
+        ):
+            checked = _review_unscored_major(engine, second, reviews, outcome_boards, outcomes, plan, config.multipv)
         # Avoid bringing a queen or rook off its home rank on the
         # strength of a speculative attack during development.
         home = chess.BB_RANK_1 if belief.color else chess.BB_RANK_8
         deployed = (visible.queens | visible.rooks) & ~home
-        if (
+        if checked is not None:
+            plan = checked
+        elif (
             spare >= 2
             and quiet
             and not (changed or mate_roots or urgent_defense or (last and last.pawn_capture_available))
@@ -819,6 +831,80 @@ def _compare_capture(
     return None
 
 
+def _major_exposed(board: chess.Board, move: chess.Move, target: chess.Square) -> bool:
+    threshold = PIECE_VALUES[chess.QUEEN] - PIECE_VALUES[chess.ROOK]
+    gain = _material_gain(board, move)
+    board.push(move)
+    replies = board.generate_legal_captures(to_mask=chess.BB_SQUARES[target])
+    loses = any(_reply_gain(board, reply) - gain >= threshold for reply in replies)
+    board.pop()
+    return loses
+
+
+def _review_unscored_major(
+    engine: Any,
+    limit: chess.engine.Limit,
+    reviews: Sequence[tuple[int, chess.Board, dict[chess.Move, float]]],
+    boards: Sequence[chess.Board],
+    outcomes: Sequence[Mapping[str, tuple[float, float | None]]],
+    plan: tuple[str, ...],
+    multipv: int,
+) -> tuple[str, ...] | None:
+    """Spend two spare searches on a risky route no engine board allows."""
+    remaining = list(range(len(boards)))
+    for index, uci in enumerate(plan):
+        if any(uci in outcomes[i] for i, _, _ in reviews):
+            break
+        attempt = chess.Move.from_uci(uci)
+        legal = [i for i in remaining if uci in outcomes[i]]
+        pending = remaining
+        remaining = [i for i in remaining if uci not in outcomes[i]]
+        if len(legal) < 2 or boards[0].piece_type_at(attempt.from_square) not in (chess.QUEEN, chess.ROOK):
+            continue
+        danger = {}
+        for i in legal:
+            board = boards[i]
+            if _major_exposed(board, attempt, attempt.to_square):
+                danger[board.board_fen()] = board
+                if len(danger) == 2:
+                    break
+        if len(danger) < 2:
+            continue
+
+        # Do not restore a board ruled out by an earlier refusal. The
+        # replacement must work safely even where the original would fail.
+        reported = {m for _, _, lines in reviews for m in lines if m.from_square == attempt.from_square}
+        roots = [attempt]
+        for move in sorted(reported, key=chess.Move.uci):
+            if all(
+                move.uci() in outcomes[i] and not _major_exposed(boards[i], move, move.to_square)
+                for i in pending
+            ):
+                roots.append(move)
+        if not 2 <= len(roots) <= multipv:
+            continue
+
+        # Pick the smallest worst shortfall from the best line on each
+        # board. An extreme score on one cannot erase a loss on the other.
+        threshold = PIECE_VALUES[chess.QUEEN] - PIECE_VALUES[chess.ROOK]
+        gaps = {move: 0.0 for move in roots[1:]}
+        for board in danger.values():
+            scores = _sample_scores(board=board, root_moves=roots, engine=engine, limit=limit, multipv=len(roots))
+            if len(scores) != len(roots):
+                return plan
+            best = max(scores.values())
+            gaps = {
+                move: max(gap, best - scores[move])
+                for move, gap in gaps.items()
+                if scores[move] - scores[attempt] >= threshold
+            }
+            if not gaps:
+                return plan
+        escape = min(gaps, key=gaps.get).uci()
+        return plan[:index] + (escape,) + tuple(u for u in plan[index:] if u != escape)
+    return None
+
+
 def _major_escape(
     engine: Any,
     limit: chess.engine.Limit,
@@ -854,17 +940,9 @@ def _major_escape(
     threat = max(pairs, key=lambda move: pairs[move][:2])
     boards = [chess.Board(fen) for fen in pairs[threat][2:]]
 
-    def exposed(board: chess.Board, move: chess.Move, target: chess.Square) -> bool:
-        gain = _material_gain(board, move)
-        board.push(move)
-        replies = board.generate_legal_captures(to_mask=chess.BB_SQUARES[target])
-        loses = any(_reply_gain(board, reply) - gain >= threshold for reply in replies)
-        board.pop()
-        return loses
-
     # Two favorable comparisons cannot justify increasing the number
     # of tactical boards where we lose the piece for little in return.
-    before = sum(exposed(board, push, threat.to_square) for board in samples)
+    before = sum(_major_exposed(board, push, threat.to_square) for board in samples)
     roots = [push]
     for move in escapes:
         if move.from_square != threat.to_square:
@@ -875,7 +953,7 @@ def _major_escape(
                 not board.turn, move.to_square, board.occupied & ~chess.BB_SQUARES[move.from_square]
             )
             for board in boards
-        ) and sum(exposed(board, move, move.to_square) for board in samples) <= before:
+        ) and sum(_major_exposed(board, move, move.to_square) for board in samples) <= before:
             roots.append(move)
     if not 2 <= len(roots) <= multipv:
         return None

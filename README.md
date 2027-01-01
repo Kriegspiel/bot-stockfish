@@ -97,6 +97,23 @@ any of the three rulesets can still finish.
    attempts again. Skip this validation below ten seconds. With at most
    three enemy pieces the tactical check still tests each legal move.
 
+   The plan can start with attempts that none of the initial engine
+   positions permits. Before the first attempt legal on an engine board,
+   look for a rook or queen move that loses at least 400 centipawns on
+   the arriving piece in two distinct tactical positions. Count only
+   positions still possible after earlier refusals, and include capture
+   gains and immediate recaptures.
+
+   Consider alternative routes for that piece from the original Stockfish
+   lines. Require each route to be legal and avoid that loss throughout
+   the remaining sample. If the routes and original move fit in MultiPV,
+   compare them together on both dangerous boards. The replacement must
+   beat the original by at least 400 centipawns in both searches. Among
+   qualifying routes, choose the one with the smallest worst deficit from
+   each board's best score. Keep earlier attempts and the old retry order.
+   Skip this review after check or a positive pawn call, during urgent
+   mate or promotion defense, or if a prior review changed the scores.
+
    In Wild 16, when the ordinary queen discount is inactive, check for
    a planned queen capture of a pawn, knight or bishop that would reveal
    the queen's square. Require two distinct positions in the tactical
