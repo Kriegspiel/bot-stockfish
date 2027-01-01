@@ -163,6 +163,23 @@ any of the three rulesets can still finish.
    A pawn capture call in Cincinnati only says a pawn can capture
    somewhere. It does not confirm a target for a rook or queen.
 
+   A refused rook or queen slide may suggest trying a shorter move
+   on the same line. Sometimes only one of at least four remaining
+   boards allows that retry, and it predicts a valuable capture.
+   When the target is a rook or queen, compare the retry with the
+   next planned move. The alternative must work on that one board
+   and on a majority of the remaining boards.
+
+   Require support from Stockfish on a different board where both
+   slides fail. Wherever the alternative works on such an analyzed
+   board, it must appear within two pawns of the best reported move.
+   Use one spare search to compare both moves directly on the board
+   that predicts the capture. Swap the two retries only if the
+   alternative trails by at most a pawn. Keep the first slide and
+   the speculative capture available. Skip this review on short
+   clocks, after check or a capture announcement, during urgent
+   defense, or when either side has at most two pieces.
+
    When every sample permits the same rook move and an initial Stockfish
    line shows it capturing a piece, the destination could still be empty.
    Outside check, with no capture announced, look for two distinct

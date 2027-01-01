@@ -2130,3 +2130,127 @@ def test_king_support_cannot_come_only_from_boards_that_lose_the_queen():
     assert _escort_last_pawn(positions, plan, scores) == plan
     scores[boards[-1].board_fen()][step] = -100
     assert _escort_last_pawn(positions, plan, scores) == plan[::-1]
+
+
+def _uncertain_rook_slide():
+    boards = []
+    visible = chess.Board("8/8/8/8/8/8/8/R3K1N1 w - - 0 1")
+    for blocker in (None, chess.A7, chess.A3, chess.A4, chess.A5):
+        board = visible.copy()
+        board.set_piece_at(chess.E8, chess.Piece(chess.KING, chess.BLACK))
+        queen = chess.A7 if blocker == chess.A7 else chess.A8
+        board.set_piece_at(queen, chess.Piece(chess.QUEEN, chess.BLACK))
+        pawn = chess.B7 if blocker in (None, chess.A7) else blocker
+        board.set_piece_at(pawn, chess.Piece(chess.PAWN, chess.BLACK))
+        assert board.is_valid()
+        boards.append(board)
+    return boards
+
+
+@pytest.mark.parametrize(
+    "clock,call,capture,margin,second",
+    [
+        (10, False, False, 100, "g1h3"),
+        (10, False, False, 101, "a1a7"),
+        (9, False, False, 100, "a1a7"),
+        (10, True, False, 100, "a1a7"),
+        (10, False, True, 100, "a1a7"),
+    ],
+)
+def test_rare_rook_retry_keeps_the_first_slide_and_uses_one_spare_comparison(clock, call, capture, margin, second):
+    from stockfish_bot.evidence import Event
+
+    boards = _uncertain_rook_slide()
+    belief = BeliefState(
+        color=chess.WHITE,
+        visible_fen="8/8/8/8/8/8/8/R3K1N1 w - - 0 1",
+        legal_actions=("a1a8", "a1a7", "g1f3", "g1h3", "e1f1", "e1d1"),
+        positions=tuple(board.fen() for board in boards),
+        events=(Event(False, pawn_tries=int(call), capture_square=chess.B4 if capture else None),),
+        seconds_left=clock,
+    )
+    calls = []
+
+    class CountedEngine(FakeEngine):
+        def analyse(self, board, limit, *, root_moves, multipv):
+            calls.append((board.fen(), [m.uci() for m in root_moves], limit.time))
+            return super().analyse(board, limit, root_moves=root_moves, multipv=multipv)
+
+    engine = CountedEngine({"a1a8": 900, "a1a7": margin, "g1f3": -50, "g1h3": 0, "e1f1": -90, "e1d1": -100})
+    order = ranked_actions(
+        belief, config=StockfishConfig(multipv=3, random_seed=2), engine_factory=lambda _: engine
+    )
+    assert order[0:2] == ("a1a8", second)
+    assert set(order[1:3]) == {"g1h3", "a1a7"}
+    assert sorted(order) == sorted(belief.legal_actions)
+    if clock >= 10 and not call and not capture:
+        assert len(calls) == 5
+        assert calls[-1] == (boards[1].fen(), ["a1a7", "g1h3"], pytest.approx(0.015))
+    else:
+        assert len(calls) == (2 if clock < 10 else 4)
+    assert sum(t for _, _, t in calls) <= 0.2
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["too_few", "two_captures", "small_piece", "missing", "remote", "refuted", "mate", "unsafe", "incomplete"],
+)
+def test_blocked_raid_requires_two_different_boards_and_complete_scores(reason):
+    from stockfish_bot.policy import _review_blocked_raid
+
+    boards = _uncertain_rook_slide()
+    plan = ("a1a8", "a1a7", "g1h3")
+    other = chess.Move.from_uci(plan[2])
+    lines = {other: 100, chess.Move.from_uci("g1f3"): 200}
+    index = 2
+    if reason == "too_few":
+        boards.pop()
+    elif reason == "two_captures":
+        boards[2].remove_piece_at(chess.A3)
+        boards[2].remove_piece_at(chess.A8)
+        boards[2].set_piece_at(chess.A7, chess.Piece(chess.ROOK, chess.BLACK))
+    elif reason == "small_piece":
+        boards[1].set_piece_at(chess.A7, chess.Piece(chess.BISHOP, chess.BLACK))
+    elif reason == "missing":
+        del lines[other]
+    elif reason == "remote":
+        lines[other] = -1
+    elif reason == "refuted":
+        index = 0  # The first slide worked here.
+    outcomes = [{u: (0, None) for u in plan if board.is_legal(chess.Move.from_uci(u))} for board in boards]
+    reviews = [(index, boards[index], lines)]
+    engine = None  # All other guards should return before requesting another search.
+    if reason == "mate":
+        engine = FakeEngine({"a1a7": 99998, "g1h3": 99997})
+    elif reason == "unsafe":
+        engine = FakeEngine({"a1a7": -99995, "g1h3": -99994})
+    elif reason == "incomplete":
+        class Incomplete(FakeEngine):
+            def analyse(self, board, limit, *, root_moves, multipv):
+                return super().analyse(board, limit, root_moves=root_moves, multipv=1)
+
+        engine = Incomplete({})
+    assert _review_blocked_raid(engine, chess.engine.Limit(depth=6), plan, boards, reviews, outcomes) == plan
+
+
+@pytest.mark.skipif(not shutil.which("stockfish"), reason="local Stockfish binary required")
+@pytest.mark.parametrize("white", [True, False])
+def test_stockfish_compares_the_alternative_on_the_only_board_with_a_rook_capture(white):
+    from stockfish_bot.policy import _review_blocked_raid, _sample_scores
+
+    plan = ("a1a8", "a1a7", "d3e4") if white else ("a8a1", "a8a2", "d6e5")
+    boards = []
+    for blocker in (None, chess.A3, chess.A4, chess.A5):
+        board = chess.Board("7k/r1p5/8/8/4q3/3B4/8/R5K1 w - - 0 1")
+        if blocker is not None:
+            board.set_piece_at(blocker, chess.Piece(chess.PAWN, chess.BLACK))
+        assert board.is_valid()
+        boards.append(board if white else board.mirror())
+    outcomes = [{u: (0, None) for u in plan if board.is_legal(chess.Move.from_uci(u))} for board in boards]
+    limit = chess.engine.Limit(depth=6)
+    with chess.engine.SimpleEngine.popen_uci("stockfish") as engine:
+        lines = _sample_scores(
+            board=boards[1], root_moves=list(boards[1].legal_moves), engine=engine, limit=limit, multipv=3
+        )
+        order = _review_blocked_raid(engine, limit, plan, boards, [(1, boards[1], lines)], outcomes)
+    assert order == (plan[0], plan[2], plan[1])
