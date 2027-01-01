@@ -202,19 +202,17 @@ def ranked_actions_with_engine(
     if not outcomes:
         return fallback
     last = latest_move(belief)
+    mate_retries = {}
+    confirmed = False
     for move in mate_roots:
         # A pawn call guarantees a capture opportunity. Require unanimity
         # before favoring a possible mate over that material.
-        if not _supported_mate(move, belief.positions, require_all=bool(last and last.pawn_capture_available)):
-            continue
-        uci = moves[move]
-        for board, row in zip(outcome_boards, outcomes):
-            # A king can attack a defended square without being able to
-            # capture there. Replace the exposure cost only on mating boards.
-            board.push(move)
-            if board.is_checkmate():
-                row[uci] = (_MATE_REWARD, row[uci][1])
-            board.pop()
+        support = _mate_support(move, belief.positions, require_all=bool(last and last.pawn_capture_available))
+        if 2 * support > len(belief.positions):
+            _credit_mate(move, outcome_boards, outcomes)
+            confirmed = True
+        elif support:
+            mate_retries[moves[move]] = move
     bonuses = _route_bonuses(belief, visible, moves, config.weights)
     if runner is not None and _has_runner(boards[0], runner):
         _cover_runner(boards[0], runner, moves, bonuses, config.weights)
@@ -259,6 +257,14 @@ def ranked_actions_with_engine(
     if reviews:
         second = replace(limit, time=seconds * 0.3) if seconds else limit
         changed, spare = _review_plan(engine, second, reviews, plan, outcomes)
+        # A possible mate can already be the planned reply to a refusal.
+        # Compare it directly where an earlier attempt would succeed.
+        if mate_retries and not confirmed and len(reviews) == samples and spare:
+            mate, used = _review_mate_retry(engine, second, reviews, plan, outcomes, mate_retries, spare)
+            spare -= used
+            if mate:
+                _credit_mate(mate, outcome_boards, outcomes)
+                changed = True
         # Check just one risky capture, possibly outside the UCI sample.
         # The two searches must fit in unused review slots.
         risk = None
@@ -360,21 +366,34 @@ def _promotion_risks(
     return {uci: losses.get(uci, 0) / count for uci, count in counts.items()}
 
 
-def _supported_mate(move: chess.Move, positions: Sequence[str], *, require_all: bool) -> bool:
+def _mate_support(move: chess.Move, positions: Sequence[str], *, require_all: bool) -> int:
     """Check a Stockfish mate in one against the entire player-view pool."""
     mates = 0
     placements = set()
     for fen in positions:
         board = chess.Board(fen)
         if not board.is_legal(move):
-            return False
+            return 0
         board.push(move)
         if board.is_checkmate():
             mates += 1
             placements.add(board.board_fen())
         elif require_all or board.is_stalemate():
-            return False
-    return len(placements) >= 2 and 2 * mates > len(positions)
+            return 0
+    return mates if len(placements) >= 2 else 0
+
+
+def _credit_mate(
+    move: chess.Move, boards: Sequence[chess.Board], outcomes: list[dict[str, tuple[float, float | None]]]
+) -> None:
+    # A king can attack a defended square without being able to capture
+    # there. Replace the exposure cost only on mating boards.
+    uci = move.uci()
+    for board, row in zip(boards, outcomes):
+        board.push(move)
+        if board.is_checkmate():
+            row[uci] = (_MATE_REWARD, row[uci][1])
+        board.pop()
 
 
 def _mate_threats(positions: Sequence[str], moves: Mapping[chess.Move, str]) -> dict[str, float]:
@@ -505,6 +524,43 @@ def _review_plan(
                 row[uci] = (tactical, measured)
                 changed = True
     return changed, spare
+
+
+def _review_mate_retry(
+    engine: Any,
+    limit: chess.engine.Limit,
+    reviews: Sequence[tuple[int, chess.Board, dict[chess.Move, float]]],
+    plan: Sequence[str],
+    outcomes: list[dict[str, tuple[float, float | None]]],
+    candidates: Mapping[str, chess.Move],
+    spare: int,
+) -> tuple[chess.Move | None, int]:
+    """Check a minority mate already selected on some of the engine boards."""
+    first = [next(uci for uci in plan if uci in outcomes[i]) for i, _, _ in reviews]
+    # Candidates work on every board, so only one can be reached in a plan.
+    move = next((candidates[uci] for uci in first if uci in candidates), None)
+    if not move:
+        return None, 0
+    # An earlier attempt can itself be a weak move. Retain a clear
+    # objection from the original search even if a head-to-head pair
+    # would prefer the retry to that particular attempt.
+    threshold = PIECE_VALUES[chess.QUEEN] - PIECE_VALUES[chess.ROOK]
+    if any(move in lines and max(lines.values()) - lines[move] >= threshold for _, _, lines in reviews):
+        return None, 0
+    compare = [(board, chess.Move.from_uci(u)) for u, (_, board, _) in zip(first, reviews) if u != move.uci()]
+    if not compare or len(compare) > spare:
+        return None, 0
+    for used, (board, earlier) in enumerate(compare, 1):
+        pair = _sample_scores(board=board, root_moves=[earlier, move], engine=engine, limit=limit, multipv=2)
+        if earlier not in pair or move not in pair:
+            return None, used
+        # Keep a faster mate and reject a swing as large as a queen
+        # for a rook, the same threshold used for speculative captures.
+        if pair[earlier] == _MATE_SCORE - 1 and pair[move] < pair[earlier]:
+            return None, used
+        if pair[earlier] - pair[move] >= threshold:
+            return None, used
+    return move, len(compare)
 
 
 @dataclass(frozen=True)

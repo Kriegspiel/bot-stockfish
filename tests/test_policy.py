@@ -233,21 +233,21 @@ _NO_MATE = "3k4/ppp2Q2/7B/8/8/1K6/8/8 w - - 0 1"
 @pytest.mark.parametrize(
     "positions, require_all, expected",
     [
-        ((_MATE_A,), False, False),
-        ((_MATE_A, _MATE_A.replace("0 1", "2 2")), False, False),
-        ((_MATE_A, _MATE_B), True, True),
-        ((_MATE_A, _MATE_B, _NO_MATE), False, True),
-        ((_MATE_A, _MATE_B, _NO_MATE), True, False),
-        ((_MATE_A, _MATE_B, _NO_MATE, _NO_MATE.replace("ppp2Q2", "1pp2Q2")), False, False),
-        ((_MATE_A, _MATE_B, "8/5Q2/7B/8/8/1K6/8/1k6 w - - 0 1"), False, False),  # Stalemate.
-        ((_MATE_A, _MATE_B, "7k/pp3Q2/7B/8/3n4/1K6/8/8 w - - 0 1"), False, False),  # In check.
+        ((_MATE_A,), False, 0),
+        ((_MATE_A, _MATE_A.replace("0 1", "2 2")), False, 0),
+        ((_MATE_A, _MATE_B), True, 2),
+        ((_MATE_A, _MATE_B, _NO_MATE), False, 2),
+        ((_MATE_A, _MATE_B, _NO_MATE), True, 0),
+        ((_MATE_A, _MATE_B, _NO_MATE, _NO_MATE.replace("ppp2Q2", "1pp2Q2")), False, 2),
+        ((_MATE_A, _MATE_B, "8/5Q2/7B/8/8/1K6/8/1k6 w - - 0 1"), False, 0),  # Stalemate.
+        ((_MATE_A, _MATE_B, "7k/pp3Q2/7B/8/3n4/1K6/8/8 w - - 0 1"), False, 0),  # In check.
     ],
 )
-def test_supported_mate_checks_legality_stalemate_and_distinct_majority(positions, require_all, expected):
-    from stockfish_bot.policy import _supported_mate
+def test_mate_support_checks_legality_stalemate_and_distinct_positions(positions, require_all, expected):
+    from stockfish_bot.policy import _mate_support
 
     assert all(chess.Board(fen).is_valid() for fen in positions)
-    assert _supported_mate(chess.Move.from_uci("f7g7"), positions, require_all=require_all) is expected
+    assert _mate_support(chess.Move.from_uci("f7g7"), positions, require_all=require_all) == expected
 
 
 @pytest.mark.parametrize(
@@ -327,6 +327,91 @@ def test_uci_mate_outweighs_the_kings_illegal_recapture(color):
     )
     config = StockfishConfig(stockfish_path="stockfish", time_limit_seconds=0, depth=4)
     assert ranked_actions(belief, config=config) == (mate, quiet)
+
+
+@pytest.fixture
+def mate_retry():
+    # Qf5 is blocked on precisely the two boards where Qg7 mates.
+    return BeliefState(
+        color=chess.WHITE,
+        visible_fen="8/5Q2/7B/8/8/1K6/8/8 w - - 0 1",
+        legal_actions=("f7g7", "f7f5", "f7g8", "f7h7"),
+        positions=(
+            "7k/1pp2Q2/5p1B/8/8/1K6/8/8 w - - 0 1",
+            "7k/pp3Q2/5p1B/8/8/1K6/8/8 w - - 0 1",
+            _NO_MATE,
+            "3k4/1pp2Q2/p6B/8/8/1K6/8/8 w - - 0 1",
+            "3k4/1pp2Q2/7B/p7/8/1K6/8/8 w - - 0 1",
+        ),
+        ruleset="wild16",
+    )
+
+
+@pytest.mark.parametrize(
+    "comparison, first, extra",
+    [
+        ("small", "f7g7", 2),
+        ("initial", "f7f5", 0),
+        ("large", "f7f5", 2),
+        ("missing", "f7f5", 1),
+        ("faster", "f7f5", 1),
+    ],
+)
+def test_mate_retry_compares_every_displaced_attempt(mate_retry, comparison, first, extra):
+    calls = []
+
+    class RetryEngine(FakeEngine):
+        def analyse(self, board, limit, *, root_moves, multipv):
+            assert all(board.is_legal(m) for m in root_moves)
+            assert multipv == 2
+            calls.append(limit.time)
+            if comparison == "initial":
+                self.scores["f7f5"] = 400
+            if len(root_moves) == 2:
+                assert [m.uci() for m in root_moves] == ["f7f5", "f7g7"]
+                assert board.king(chess.BLACK) == chess.D8
+                if comparison == "missing":
+                    multipv = 1
+                if comparison == "large" and len(calls) == 6:
+                    self.scores["f7f5"] = 400
+            lines = super().analyse(board, limit, root_moves=root_moves, multipv=multipv)
+            if board.king(chess.BLACK) == chess.H8:
+                assert lines[0]["pv"][0].uci() == "f7g7"
+                lines[0]["score"] = chess.engine.PovScore(chess.engine.Mate(1), chess.WHITE)
+            elif comparison == "faster" and len(root_moves) == 2:
+                for distance, line in enumerate(lines, 1):
+                    line["score"] = chess.engine.PovScore(chess.engine.Mate(distance), chess.WHITE)
+            return lines
+
+    engine = RetryEngine({"f7f5": 399, "f7g7": 0, "f7h7": -500, "f7g8": -500})
+    config = StockfishConfig(multipv=2, random_seed=1)
+    order = ranked_actions(mate_retry, config=config, engine_factory=lambda _: engine)
+    assert order[0] == first
+    assert set(order) == set(mate_retry.legal_actions)
+    assert calls == pytest.approx([0.035] * 4 + [0.015] * extra)
+
+
+@pytest.mark.parametrize("spare, prior", [(1, 2), (3, 0), (3, 3)])
+def test_skip_mate_retry_without_coverage_or_time(spare, prior):
+    from stockfish_bot.policy import _review_mate_retry
+
+    board = chess.Board()
+    candidate = chess.Move.from_uci("e2e4")
+    reviews = [(i, board, {}) for i in range(3)]
+    outcomes = [{"e2e4": (0, 0)} for _ in reviews]
+    for row in outcomes[:prior]:
+        row["d2d4"] = (0, 0)
+    # No UCI process should be needed if a comparison cannot cover all
+    # differences or every board would already accept the same attempt.
+    assert _review_mate_retry(
+        None, chess.engine.Limit(depth=2), reviews, ("d2d4", "e2e4"), outcomes, {"e2e4": candidate}, spare
+    ) == (None, 0)
+
+
+@pytest.mark.skipif(not shutil.which("stockfish"), reason="local Stockfish binary required")
+def test_uci_compares_the_mating_retry(mate_retry):
+    config = StockfishConfig(stockfish_path="stockfish", time_limit_seconds=0, depth=4, multipv=2, random_seed=1)
+    assert ranked_actions(mate_retry, config=config)[0] == "f7g7"
 
 
 def test_mate_threat_outside_engine_sample_beats_a_speculative_pawn_capture():

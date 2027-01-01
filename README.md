@@ -72,13 +72,21 @@ any of the three rulesets can still finish.
    king attacks every adjacent square but cannot take a protected queen.
    Check each mate in one reported in the initial engine pass against
    every position in the pool. Require a legal move on every board, no
-   stalemates and mate on a strict majority, with at least two distinct
-   mating positions. A positive Wild 16 or Cincinnati pawn call guarantees
-   a capture opportunity, so in that case require mate on every board.
-   Use the usual mate reward only where the move actually gives mate.
-   Keep the original scores elsewhere. This validation makes no additional
-   engine requests and is skipped below ten seconds. With at most three
-   enemy pieces the existing tactical check still tests each legal move.
+   stalemates and at least two distinct mating positions. Credit a strict
+   majority immediately. A positive Wild 16 or Cincinnati pawn call
+   guarantees a capture opportunity, so in that case require mate on
+   every board. Use the usual reward only on boards that actually mate.
+
+   Without a majority, a possible mate may already be the first move
+   that would succeed on some engine boards after earlier attempts fail.
+   When all engine boards are available for review, compare that retry
+   directly with each earlier attempt it would displace. Skip the review
+   unless all comparisons fit in the unused search slots. Keep the old
+   scores if either search reports a loss of at least 400 centipawns,
+   if a comparison would give up immediate mate or if a pair is incomplete.
+   Otherwise include the mating boards in the usual scoring and rank the
+   attempts again. Skip this validation below ten seconds. With at most
+   three enemy pieces the tactical check still tests each legal move.
 
    In Wild 16, when the ordinary queen discount is inactive, check for
    a planned queen capture of a pawn, knight or bishop that would reveal
@@ -152,8 +160,8 @@ legal attempts than the configured MultiPV count, it can reserve 30% of
 the board's budget for a second search. If the first planned attempt that
 would succeed there has no reported score, Stockfish compares it directly
 with that board's best move. A larger measured loss can change the plan
-once. When two planned roots already have scores, the two unused review
-slots can instead check one risky capture, including on a board outside
+once. After any mating retry comparisons, two remaining review slots
+can check one risky capture, including on a board outside
 the initial engine sample. The review requires MultiPV of at least
 two and a per-board budget of at least 20 ms or a fixed-depth search.
 Below ten seconds on the clock, Stockfish uses one pass.

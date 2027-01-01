@@ -1,5 +1,17 @@
 # Release Notes
 
+## 1.11.0 — Compare a possible mating retry with earlier attempts
+
+- Review a Stockfish mate in one already planned after a refusal when
+  it lacks majority support. Keep the full-pool legality, stalemate,
+  distinct placement and announced pawn capture safeguards.
+- Spend only unused review slots. Compare each displaced attempt on
+  its own engine board. Keep the original scores if either search finds
+  a deficit of at least 400 centipawns, the retry gives up immediate
+  mate or a pair is incomplete. Credit only boards where the retry mates.
+- The clock limits, short-clock fallback, dependencies and checkpoint
+  format are unchanged. Use fresh tuning state for this version.
+
 ## 1.10.0 — Check Stockfish mates against the full position pool
 
 - Credit a mate in one found by the initial Stockfish search even when
