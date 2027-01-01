@@ -163,6 +163,26 @@ any of the three rulesets can still finish.
    A pawn capture call in Cincinnati only says a pawn can capture
    somewhere. It does not confirm a target for a rook or queen.
 
+   A back-rank rook attack can look like a free pawn or minor piece
+   in Stockfish's sample. On a quiet turn with at least ten seconds
+   left, check the landing square across the tracked positions that
+   survive earlier refusals. Keep the plan if the move could end the
+   game, a search predicts a forced mate for us, or an engine position
+   shows a rook or queen to take. Require two distinct positions that
+   lose the whole rook and a net material loss across the legal routes,
+   counting immediate exchanges on that square.
+
+   Use an alternative only if every original Stockfish search that
+   reported the attack also scored the alternative. It may trail by
+   at most the target's value in each search, so it must at least tie
+   on empty landings. Prefer the smallest worst shortfall. The move
+   must work wherever the attack would, at least match its aggregate
+   exchange value there, and avoid losing a knight's worth of material
+   on its landing square anywhere in the remaining pool. Keep earlier
+   probes and the original attack as a retry. Skip this check for pawn
+   calls, urgent defenses and the lone major ending. It uses no extra
+   engine searches.
+
    A refused rook or queen slide may suggest trying a shorter move
    on the same line. Sometimes only one of at least four remaining
    boards allows that retry, and it predicts a valuable capture.

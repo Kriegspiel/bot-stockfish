@@ -1,5 +1,17 @@
 # Release Notes
 
+## 1.22.0 — Check the landing square before a back-rank rook capture
+
+- After accounting for earlier refusals, compare a speculative capture
+  with empty landings where an unseen defender can take the rook.
+  Require two outright losses and a negative balance across the legal
+  positions before changing the plan.
+- Use a safer move from the same Stockfish searches and retain the
+  attack as a retry. A real capture can still be delayed if the
+  reconstructed positions overstate the risk.
+- Reuse existing engine scores on quiet turns with at least ten
+  seconds left. No new searches, settings or dependencies.
+
 ## 1.21.0 — Check a speculative capture after a blocked slide
 
 - Keep the first rook or queen attempt. If just one of several

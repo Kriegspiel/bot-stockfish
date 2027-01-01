@@ -2254,3 +2254,153 @@ def test_stockfish_compares_the_alternative_on_the_only_board_with_a_rook_captur
         )
         order = _review_blocked_raid(engine, limit, plan, boards, [(1, boards[1], lines)], outcomes)
     assert order == (plan[0], plan[2], plan[1])
+
+
+def _rook_raid_boards():
+    # One loose knight, two empty landings defended by a rook, one blocked file.
+    return [
+        chess.Board(f"{top}/8/2q5/3B4/5PPP/R5K1 w - - 0 1")
+        for top in ("n7/5pkp/7r", "2r5/5pkp/7n", "3r4/5pkp/7n")
+    ] + [chess.Board("2r5/5pkp/8/n7/2q5/3B4/5PPP/R5K1 w - - 0 1")]
+
+
+def _raid_result(boards, plan, scored):
+    from stockfish_bot.policy import _guard_rook_raid
+
+    before = [board.fen() for board in boards]
+    assert all(board.is_valid() for board in boards)
+    reviews = [(i, boards[i], lines) for i, lines in scored.items()]
+    outcomes = [{u: (0, None) for u in plan if board.is_legal(chess.Move.from_uci(u))} for board in boards]
+    order = _guard_rook_raid(before, plan, reviews, outcomes)
+    assert [board.fen() for board in boards] == before
+    return order
+
+
+@pytest.mark.parametrize("white", [True, False])
+@pytest.mark.skipif(not shutil.which("stockfish"), reason="local Stockfish binary required")
+def test_uci_alternative_covers_the_rook_raid_after_a_refused_pawn_probe(white):
+    from stockfish_bot.policy import _sample_scores
+
+    boards = [q if white else q.mirror() for q in _rook_raid_boards()]
+    plan = ("f2e3", "a1a8", "d3c4") if white else ("f7e6", "a8a1", "d6c5")
+    raid, other = map(chess.Move.from_uci, plan[1:])
+    with chess.engine.SimpleEngine.popen_uci("stockfish") as engine:
+        lines = _sample_scores(
+            board=boards[0], root_moves=[raid, other], engine=engine, limit=chess.engine.Limit(depth=6), multipv=2
+        )
+    assert lines[other] > lines[raid]
+    assert _raid_result(boards, plan, {0: lines, 3: {other: 0}}) == (plan[0], plan[2], plan[1])
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "duplicate", "earlier_success", "major", "missing", "expensive", "mate", "losing",
+        "no_capture", "quiet_worse", "incomplete", "hanging", "terminal", "ahead",
+    ],
+)
+def test_rook_raid_needs_real_agreement_and_distinct_surviving_dangers(reason):
+    boards = _rook_raid_boards()
+    plan = ("f2e3", "a1a8", "d3c4")
+    raid, other = map(chess.Move.from_uci, plan[1:])
+    lines = {raid: 400, other: 80}
+    scores = {0: lines, 3: {other: 50}}
+    if reason == "duplicate":
+        boards[2] = boards[1].copy()
+        boards[2].halfmove_clock = 9
+    elif reason == "earlier_success":
+        boards[2].set_piece_at(chess.E3, chess.Piece(chess.PAWN, chess.BLACK))
+    elif reason == "major":
+        boards[0].set_piece_at(chess.A8, chess.Piece(chess.QUEEN, chess.BLACK))
+    elif reason == "missing":
+        del lines[raid]
+    elif reason == "expensive":
+        lines[other] -= 1
+    elif reason == "mate":
+        lines.update({raid: 99997, other: 99992})
+    elif reason == "losing":
+        lines.update({raid: -99998, other: -99997})
+    elif reason == "no_capture":
+        boards[0].remove_piece_at(chess.A8)
+        lines[other] = 500
+    elif reason == "quiet_worse":
+        scores[1] = {raid: -50, other: -51}
+    elif reason == "incomplete":
+        scores[1] = {raid: -50}
+    elif reason == "hanging":
+        boards[3].remove_piece_at(chess.C4)
+    elif reason == "terminal":
+        boards.append(chess.Board("7k/6pp/8/8/8/3B4/5PPP/R5K1 w - - 0 1"))
+    else:
+        for square in (chess.C6, chess.D6, chess.E6):
+            extra = boards[0].copy()
+            extra.set_piece_at(square, extra.remove_piece_at(chess.H6))
+            boards.append(extra)
+    assert _raid_result(boards, plan, scores) == plan
+
+
+def test_rook_alternative_must_cover_every_route_and_match_a_quiet_score():
+    boards = _rook_raid_boards()
+    plan = ("a1a8", "d3c4", "g2g3")
+    raid, other, pawn = map(chess.Move.from_uci, plan)
+    scores = {0: {raid: 375, other: 55, pawn: 85}, 1: {raid: -150, other: -150, pawn: -125}}
+    boards[2].set_piece_at(chess.G3, chess.Piece(chess.PAWN, chess.BLACK))
+    assert _raid_result(boards, plan, scores) == ("d3c4", "a1a8", "g2g3")
+
+
+@pytest.mark.parametrize("clock, call, capture", [(10, False, False), (12, False, True), (12, True, False), (5, False, False)])
+def test_rook_guard_uses_the_full_pool_without_new_searches(clock, call, capture, monkeypatch):
+    from stockfish_bot.evidence import Event
+
+    boards = _rook_raid_boards()[:3]
+    for knight in (chess.A3, chess.A4, chess.A5, chess.A6, chess.A7):
+        for rook in (chess.C8, chess.D8, chess.E8):
+            board = boards[1].copy()
+            board.set_piece_at(knight, board.remove_piece_at(chess.H6))
+            board.set_piece_at(rook, board.remove_piece_at(chess.C8))
+            boards.append(board)
+    # The engine sees a free knight and three blocked files. Both
+    # dangerous placements lie outside the sixteen-board tactical sample.
+    seed = 1026
+    sample = random.Random(seed).sample(range(len(boards)), 16)
+    assert sample[0] == 0 and set(sample).isdisjoint({1, 2})
+    belief = BeliefState(
+        color=chess.WHITE,
+        visible_fen="8/8/8/8/8/3B4/5PPP/R5K1 w - - 0 1",
+        legal_actions=("a1a8", "g2g3", "d3c4", "f2f4", "f2f3", "d3b5"),
+        positions=tuple(board.fen() for board in boards),
+        events=(Event(False, pawn_tries=int(call), capture_square=chess.C4 if capture else None),),
+        seconds_left=clock,
+    )
+    calls = []
+
+    class CountedEngine(FakeEngine):
+        def analyse(self, board, limit, *, root_moves, multipv):
+            calls.append(limit.time)
+            return super().analyse(board, limit, root_moves=root_moves, multipv=multipv)
+
+    engine = CountedEngine({"a1a8": 300, "g2g3": 200, "d3c4": -500, "f2f4": 100})
+    order = ranked_actions(
+        belief, config=StockfishConfig(multipv=3, random_seed=seed), engine_factory=lambda _: engine
+    )
+    assert sorted(order) == sorted(belief.legal_actions)
+    if clock < 10:
+        assert len(calls) == 2
+        assert order[0] == "d3c4"
+    elif call or capture:
+        assert order[0] == "a1a8"
+    else:
+        assert order[:2] == ("g2g3", "a1a8")
+        assert sum(calls) == pytest.approx(0.2)
+
+    before = calls.copy()
+    calls.clear()
+    monkeypatch.setattr("stockfish_bot.policy._guard_rook_raid", lambda positions, plan, *_: plan)
+    original = ranked_actions(
+        belief, config=StockfishConfig(multipv=3, random_seed=seed), engine_factory=lambda _: engine
+    )
+    assert calls == before
+    if clock < 10 or call or capture:
+        assert order == original
+    else:
+        assert original[:2] == ("a1a8", "g2g3")
