@@ -901,6 +901,145 @@ def test_stockfish_confirms_the_danger_of_an_empty_landing():
     assert all(not b.move_stack for b in boards)
 
 
+_CLEAR_FILE = "7k/7p/n7/8/8/8/3R4/6K1 w - - 0 1"
+_ROOK_PRIZE = "7k/7p/8/3n4/8/8/3R4/6K1 w - - 0 1"
+_PAWN_TAKES = "7k/8/n3p3/8/8/8/3R4/6K1 w - - 0 1"
+_KING_TAKES = "8/7p/n3k3/8/8/8/3R4/6K1 w - - 0 1"
+_KNIGHT_TAKES = "7k/7p/5n2/8/8/8/3R4/6K1 w - - 0 1"
+
+
+@pytest.mark.parametrize(
+    "rule, threat, clock, samples, capture, alternative, expected, times",
+    [
+        ("wild16", _PAWN_TAKES, 60, 4, False, "d2a2", "d2a2", [0.035] * 4 + [0.015] * 2),
+        ("berkeley", _KING_TAKES, 60, 4, False, "d2a2", "d2a2", [0.035] * 4 + [0.015] * 2),
+        ("cincinnati", _PAWN_TAKES, 60, 4, False, "g1h1", "d2d5", [0.035] * 4 + [0.015] * 2),
+        ("wild16", _KING_TAKES, 60, 4, True, "d2a2", "d2d5", [0.035] * 4),
+        ("wild16", _PAWN_TAKES, 60, 1, False, "d2a2", "d2d5", [0.035]),
+        ("wild16", _PAWN_TAKES, 5, 4, False, "d2a2", "d2d5", [0.05] * 2),
+    ],
+)
+def test_review_of_an_open_rook_route(rule, threat, clock, samples, capture, alternative, expected, times):
+    from stockfish_bot.evidence import Event
+
+    calls = []
+
+    class ReviewEngine(FakeEngine):
+        def analyse(self, board, limit, *, root_moves, multipv):
+            assert all(board.is_legal(move) for move in root_moves)
+            calls.append((limit.time, board.fen(), {m.uci() for m in root_moves}, multipv))
+            self.scores = {"d2d5": -650 if board.fen() == threat else 100, alternative: 10}
+            return super().analyse(board, limit, root_moves=root_moves, multipv=multipv)
+
+    # The route is open in every sample. Only the wider tactical sample
+    # shows an enemy taking the rook. Keep the original plan if the
+    # proposed replacement moves the king instead of this rook.
+    belief = BeliefState(
+        color=chess.WHITE,
+        visible_fen="8/8/8/8/8/8/3R4/6K1 w - - 0 1",
+        legal_actions=("d2d5", "d2a2", "g1h1"),
+        positions=(_ROOK_PRIZE,) * 14 + (_KNIGHT_TAKES, threat),
+        events=(Event(False, capture_square=chess.D5 if capture else None),),
+        seconds_left=clock,
+        ruleset=rule,
+    )
+    config = StockfishConfig(sample_count=samples, multipv=2, random_seed=8)
+    order = ranked_actions(belief, config=config, engine_factory=lambda _: ReviewEngine({}))
+    assert order[0] == expected
+    assert sorted(order) == sorted(belief.legal_actions)
+    assert [t for t, *_ in calls] == pytest.approx(times)
+    if len(calls) > 4:
+        assert all(fen == _ROOK_PRIZE for _, fen, *_ in calls[:4])
+        assert calls[-2][1:] == (threat, {"d2a2", "g1h1"}, 1)
+        assert calls[-1][1:] == (threat, {alternative, "d2d5"}, 2)
+
+
+@pytest.mark.parametrize(
+    "safe, threat, score",
+    [
+        (_ROOK_PRIZE, "7k/8/n3p3/8/8/8/1b1R4/6K1 w - - 0 1", 10),  # Bishop blocks Ra2.
+        ("7k/8/8/3p4/8/8/n2R4/6K1 w - - 0 1", _PAWN_TAKES, -10),  # Rxa2 lacks a MultiPV line.
+    ],
+)
+def test_rook_replacement_needs_a_reported_score_and_an_open_route_on_the_reviewed_board(safe, threat, score):
+    calls = []
+
+    class ReviewEngine(FakeEngine):
+        def analyse(self, board, limit, *, root_moves, multipv):
+            self.scores = {"d2d5": -650 if board.fen() == threat else 260, "d2a2": score}
+            lines = super().analyse(board, limit, root_moves=root_moves, multipv=multipv)
+            calls.append([line["pv"][0].uci() for line in lines])
+            return lines
+
+    belief = BeliefState(
+        color=chess.WHITE,
+        visible_fen="8/8/8/8/8/8/3R4/6K1 w - - 0 1",
+        legal_actions=("d2d5", "d2a2", "g1h1"),
+        positions=(safe,) * 14 + (_KNIGHT_TAKES, threat),
+    )
+    config = StockfishConfig(multipv=2, random_seed=8)
+    order = ranked_actions(belief, config=config, engine_factory=lambda _: ReviewEngine({}))
+    assert len(calls) == 6
+    assert all(("d2a2" in roots) == (score > 0) for roots in calls[:4])
+    assert order[0] == "d2d5"
+
+
+def test_rook_review_skips_a_move_that_all_samples_agree_is_quiet():
+    calls = []
+
+    class CountingEngine(FakeEngine):
+        def analyse(self, board, limit, *, root_moves, multipv):
+            calls.append(limit.time)
+            return super().analyse(board, limit, root_moves=root_moves, multipv=multipv)
+
+    belief = BeliefState(
+        color=chess.WHITE,
+        visible_fen="8/8/8/8/8/8/3R4/6K1 w - - 0 1",
+        legal_actions=("d2d5", "d2a2", "g1h1"),
+        positions=(_CLEAR_FILE,) * 14 + (_PAWN_TAKES, _KING_TAKES),
+    )
+    config = StockfishConfig(multipv=2, random_seed=8)
+    engine = CountingEngine({"d2d5": 250, "d2a2": 10})
+    order = ranked_actions(belief, config=config, engine_factory=lambda _: engine)
+    assert order[0] == "d2d5"
+    assert calls == pytest.approx([0.035] * 4)
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        (_PAWN_TAKES, _CLEAR_FILE),  # Only one position allows a reply.
+        (_KING_TAKES, _KING_TAKES[:-3] + "5 3"),  # Same placement, different counters.
+        (_KNIGHT_TAKES, "7k/7p/8/8/8/4n3/3R4/6K1 w - - 0 1"),  # Neither is a pawn or king.
+        (_KNIGHT_TAKES, "4k3/8/n3p3/8/8/8/3R4/4R1K1 w - - 0 1"),  # Pinned pawn.
+        (_KNIGHT_TAKES, "8/7p/n3k3/8/2P5/8/3R4/6K1 w - - 0 1"),  # King cannot take.
+        (_KNIGHT_TAKES, "7k/8/4p3/3n4/8/8/3R4/6K1 w - - 0 1"),  # Occupied square.
+    ],
+)
+def test_rook_review_requires_two_distinct_legal_captures_including_a_pawn_or_king(first, second):
+    from stockfish_bot.policy import _rook_risk
+
+    boards = [chess.Board(fen) for fen in (first, second)]
+    row = {"d2d5": (0, 0), "d2a2": (0, 0)}
+    assert all(b.is_valid() and all(b.is_legal(chess.Move.from_uci(u)) for u in row) for b in boards)
+    assert _rook_risk(None, chess.engine.Limit(depth=1), boards, "d2d5", [row, row]) is None
+    assert [board.fen() for board in boards] == [first, second]
+    assert all(not b.move_stack for b in boards)
+
+
+@pytest.mark.skipif(not shutil.which("stockfish"), reason="local Stockfish binary required")
+def test_stockfish_checks_the_pawn_capture_board_even_when_it_comes_second():
+    from stockfish_bot.policy import _rook_risk
+
+    boards = [chess.Board(_KNIGHT_TAKES), chess.Board("7k/6pp/4p3/8/8/8/3R4/6K1 w - - 0 1")]
+    row = {"d2d5": (0, 0), "d2d8": (0, 0)}
+    assert boards[1].san(chess.Move.from_uci("d2d8")) == "Rd8#"
+    with chess.engine.SimpleEngine.popen_uci("stockfish") as engine:
+        risk = _rook_risk(engine, chess.engine.Limit(depth=6), boards, "d2d5", [row, row])
+    assert risk and risk.positions == (1, 0) and risk.score <= -400
+    assert all(not b.move_stack for b in boards)
+
+
 def test_fallback_prefers_a_king_flight_to_an_unconfirmed_major_block():
     from dataclasses import replace
 

@@ -277,20 +277,36 @@ def ranked_actions_with_engine(
             if mate:
                 _credit_mate(mate, outcome_boards, outcomes)
                 changed = True
-        # Check just one risky capture, possibly outside the UCI sample.
+        # Check just one exposed landing, possibly outside the UCI sample.
         # The two searches must fit in unused review slots.
         risk = None
         queen_review = not cautious and bool(visible.queens)
-        if spare >= 2 and queen_review:
+        first = chess.Move.from_uci(plan[0])
+        rook_review = (
+            visible.piece_type_at(first.from_square) == chess.ROOK
+            and all(plan[0] in row for row in outcomes)
+            and any(first in lines and board.is_capture(first) for _, board, lines in reviews)
+        )
+        if spare >= 2 and queen_review and not rook_review:
             risk = _queen_risk(engine, second, outcome_boards, plan, outcomes)
         elif spare >= 2 and not (last and (last.checks or last.capture_square is not None)):
-            risk = _speculative_capture_risk(engine, second, outcome_boards, plan[0], outcomes)
+            review_risk = _rook_risk if rook_review else _speculative_capture_risk
+            risk = review_risk(engine, second, outcome_boards, plan[0], outcomes)
         if changed or risk:
             plan = _attempt_plan(fallback, outcomes, bonuses, config.weights.retry, probes=probes, risk=risk)
-            # A different move cannot resolve an uncertain target if it
-            # relies on the square being empty. Require the replacement
-            # to work wherever the original speculative move was legal.
-            if risk and not queen_review and any(risk.uci in row and plan[0] not in row for row in outcomes):
+            if risk and rook_review:
+                # Require a route for this rook on the dangerous board
+                # and a real MultiPV line for it in the original sample.
+                other = chess.Move.from_uci(plan[0])
+                if (
+                    other.from_square != first.from_square
+                    or plan[0] not in outcomes[risk.positions[0]]
+                    or not any(other in lines for _, _, lines in reviews)
+                ):
+                    plan = _attempt_plan(fallback, outcomes, bonuses, config.weights.retry, probes=probes)
+            elif risk and not queen_review and any(risk.uci in row and plan[0] not in row for row in outcomes):
+                # A single-board raid needs a replacement that works
+                # wherever the original speculative move was legal.
                 plan = _attempt_plan(fallback, outcomes, bonuses, config.weights.retry, probes=probes)
     plan = _feasible_first(belief, visible, plan)
     if len(evasions) >= 2 and last and not last.ours and last.checks:
@@ -714,6 +730,39 @@ def _speculative_capture_risk(
             for j in quiet:
                 if board.board_fen() != boards[j].board_fen():
                     return _compare_capture(engine, limit, board, outcomes[i], uci, (i, j))
+    return None
+
+
+def _rook_risk(
+    engine: Any,
+    limit: chess.engine.Limit,
+    boards: Sequence[chess.Board],
+    uci: str,
+    outcomes: list[dict[str, tuple[float, float | None]]],
+) -> _CaptureRisk | None:
+    """Review a rook route open on every board if two quiet landings permit capture."""
+    move = chess.Move.from_uci(uci)
+    exposed = []
+    contact = None
+    for i, board in enumerate(boards):
+        if board.is_capture(move):
+            continue
+        board.push(move)
+        replies = board.generate_legal_captures(to_mask=chess.BB_SQUARES[move.to_square])
+        attackers = {board.piece_type_at(reply.from_square) for reply in replies}
+        board.pop()
+        if not attackers:
+            continue
+        exposed.append(i)
+        # Even a guarded rook can lose an exchange to a pawn. The king
+        # can take only when the landing square really is undefended.
+        if contact is None and len(outcomes[i]) > 1 and attackers.intersection((chess.PAWN, chess.KING)):
+            contact = i
+    if contact is not None:
+        board = boards[contact]
+        for j in exposed:
+            if board.board_fen() != boards[j].board_fen():
+                return _compare_capture(engine, limit, board, outcomes[contact], uci, (contact, j))
     return None
 
 
