@@ -675,6 +675,114 @@ def test_review_uses_first_supported_retry_and_caps_a_mating_loss():
     assert outcomes == [{"e2e4": (100, -450), "d2d4": (0, 0)}]
 
 
+# Both pieces can take a rook on d4 in one position. In the other,
+# the landing is empty and a pawn can take either piece.
+_ROOK_ON_D4 = "5rk1/8/8/7p/3r4/8/1Q6/3R2K1 w - - 0 1"
+_PAWN_COVERS_D4 = "r4rk1/8/8/2p5/8/8/1Q6/3R2K1 w - - 0 1"
+
+
+@pytest.mark.parametrize("clock, first, budget", [(10, "g1h1", [35, 35, 15]), (5, "d1d4", [50, 50])])
+def test_rook_review_does_not_send_a_queen_to_the_same_defended_square(clock, first, budget):
+    calls = []
+
+    class ProbeEngine(FakeEngine):
+        def analyse(self, board, limit, *, root_moves, multipv):
+            calls.append(limit.time * 1000)
+            if len(calls) > 2:
+                assert {m.uci() for m in root_moves} == {"d1d3", "d1d4", "b2d4"}
+                self.scores = {"d1d3": 300, "d1d4": -150, "b2d4": -400}
+            elif board.piece_at(chess.D4):
+                self.scores = {"d1d4": 300, "b2d4": 290, "d1d3": -40, "g1h1": -100, "b2c3": -100}
+            else:
+                self.scores = {"d1d3": 300, "g1h1": 280, "b2c3": 270}
+            return super().analyse(board, limit, root_moves=root_moves, multipv=multipv)
+
+    belief = BeliefState(
+        color=chess.WHITE,
+        visible_fen="8/8/8/8/8/8/1Q6/3R2K1 w - - 0 1",
+        positions=(_ROOK_ON_D4, _PAWN_COVERS_D4),
+        legal_actions=("d1d3", "g1h1", "b2c3", "d1d4", "b2d4"),
+        seconds_left=clock,
+        ruleset="cincinnati",
+    )
+    config = StockfishConfig(multipv=3, sample_count=2, random_seed=2)
+    order = ranked_actions(belief, config=config, engine_factory=lambda _: ProbeEngine({}))
+    assert order[0] == first
+    assert set(order) == set(belief.legal_actions)
+    assert calls == pytest.approx(budget)
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("both", (-300, -450)),
+        ("incomplete", (-300, -80)),
+        ("missing_anchor", (-80, -80)),
+        ("already_scored", (-300, -80)),
+        ("no_capture", (-300, -80)),
+        ("no_threat", (-300, -80)),
+        ("two_lines", (-300, -80)),
+        ("better_estimate", (-300, -80)),
+    ],
+)
+def test_review_of_a_rook_probe_can_also_price_a_queen_on_the_same_square(case, expected):
+    from stockfish_bot.policy import _review_plan
+
+    empty = chess.Board(_PAWN_COVERS_D4)
+    if case == "no_threat":
+        empty.remove_piece_at(chess.C5)
+    anchor, rook, queen = map(chess.Move.from_uci, ("d1d5", "d1d4", "b2d4"))
+    lines = {anchor: 10}
+    if case == "already_scored":
+        lines[queen] = -70
+    other = empty if case == "no_capture" else chess.Board(_ROOK_ON_D4)
+    reviews = [(0, empty, lines), (1, other, {rook: 200, queen: 190})]
+    outcomes = [{"d1d4": (20, -80), "b2d4": (30, -80)}, {"d1d4": (10, 0), "b2d4": (10, -10)}]
+    calls = []
+
+    class ReviewEngine(FakeEngine):
+        def analyse(self, board, limit, *, root_moves, multipv):
+            assert board == empty and all(board.is_legal(m) for m in root_moves)
+            calls.append((limit.time, root_moves, multipv))
+            missing = {"incomplete": queen, "missing_anchor": anchor}.get(case)
+            return super().analyse(board, limit, root_moves=[m for m in root_moves if m != missing], multipv=multipv)
+
+    engine = ReviewEngine({"d1d5": 800, "d1d4": 500, "b2d4": 750 if case == "better_estimate" else 100})
+    result = _review_plan(
+        engine,
+        chess.engine.Limit(time=0.015),
+        reviews,
+        ("d1d4", "b2d4"),
+        outcomes,
+        multipv=2 if case == "two_lines" else 3,
+    )
+    roots = [anchor, rook]
+    if case not in {"already_scored", "no_capture", "no_threat", "two_lines"}:
+        roots.append(queen)
+    assert calls == [(0.015, roots, len(roots))]
+    assert result == (case != "missing_anchor", 1)
+    assert outcomes[0] == {"d1d4": (20, expected[0]), "b2d4": (30, expected[1])}
+    assert outcomes[1] == {"d1d4": (10, 0), "b2d4": (10, -10)}
+
+
+@pytest.mark.skipif(not shutil.which("stockfish"), reason="local Stockfish binary required")
+@pytest.mark.parametrize("white", [True, False])
+def test_stockfish_checks_both_attackers_without_an_extra_search(white):
+    from stockfish_bot.policy import _review_plan
+
+    empty, occupied = map(chess.Board, (_PAWN_COVERS_D4, _ROOK_ON_D4))
+    if not white:
+        empty, occupied = empty.mirror(), occupied.mirror()
+    anchor, rook, queen = map(chess.Move.from_uci, ("d1d5", "d1d4", "b2d4") if white else ("d8d4", "d8d5", "b7d5"))
+    reviews = [(0, empty, {anchor: 0}), (1, occupied, {rook: 0, queen: -10})]
+    outcomes = [{rook.uci(): (0, -50), queen.uci(): (0, -50)}, {rook.uci(): (0, 0), queen.uci(): (0, -10)}]
+    with chess.engine.SimpleEngine.popen_uci("stockfish") as engine:
+        assert _review_plan(
+            engine, chess.engine.Limit(depth=6), reviews, (rook.uci(), queen.uci()), outcomes, multipv=3
+        ) == (True, 1)
+    assert outcomes[0][queen.uci()][1] < -50
+
+
 @pytest.mark.parametrize(
     "clock, samples, expected, times",
     [

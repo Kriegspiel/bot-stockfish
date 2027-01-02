@@ -284,7 +284,7 @@ def ranked_actions_with_engine(
     plan = _attempt_plan(fallback, outcomes, bonuses, config.weights.retry, probes=probes)
     if reviews:
         second = replace(limit, time=seconds * 0.3) if seconds else limit
-        changed, spare = _review_plan(engine, second, reviews, plan, outcomes)
+        changed, spare = _review_plan(engine, second, reviews, plan, outcomes, multipv=config.multipv)
         # A possible mate can already be the planned reply to a refusal.
         # Compare it directly where an earlier attempt would succeed.
         if mate_retries and not confirmed and len(reviews) == samples and spare:
@@ -1040,6 +1040,8 @@ def _review_plan(
     reviews: Sequence[tuple[int, chess.Board, dict[chess.Move, float]]],
     plan: Sequence[str],
     outcomes: list[dict[str, tuple[float, float | None]]],
+    *,
+    multipv: int = 2,
 ) -> tuple[bool, int]:
     """Review omitted moves and count unused comparison slots."""
     changed = False
@@ -1053,11 +1055,33 @@ def _review_plan(
             spare += 1
             continue
         anchor = max(lines, key=lines.get)
-        pair = _sample_scores(board=board, root_moves=[anchor, move], engine=engine, limit=limit, multipv=2)
-        if move in pair and anchor in pair:
+        roots = [anchor, move]
+        # A rook capture in one position can land on an empty square
+        # here. Downgrading only the rook can send a queen into the same
+        # attack on the strength of an equally optimistic estimate.
+        if (
+            multipv >= 3
+            and uci == plan[0]
+            and board.piece_type_at(move.from_square) == chess.ROOK
+            and not board.is_capture(move)
+        ):
+            for queen in board.generate_legal_moves(from_mask=board.queens, to_mask=chess.BB_SQUARES[move.to_square]):
+                if (
+                    queen.uci() in row
+                    and queen not in lines
+                    and any(queen in scores and other.is_capture(queen) for _, other, scores in reviews)
+                    and _major_exposed(board, queen, queen.to_square)
+                ):
+                    roots.append(queen)
+                    break
+        comparison = _sample_scores(board=board, root_moves=roots, engine=engine, limit=limit, multipv=len(roots))
+        for candidate in roots[1:]:
+            if candidate not in comparison or anchor not in comparison:
+                continue
+            uci = candidate.uci()
             # Never compare raw scores from different searches. An incomplete
             # second pass leaves the first estimate in place.
-            measured = max(-450.0, pair[move] - pair[anchor])
+            measured = max(-450.0, comparison[candidate] - comparison[anchor])
             tactical, estimate = row[uci]
             if estimate is not None and measured < estimate:
                 row[uci] = (tactical, measured)

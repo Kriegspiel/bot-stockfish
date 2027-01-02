@@ -337,8 +337,15 @@ The first Stockfish pass covers up to four boards by default. On a board with mo
 legal attempts than the configured MultiPV count, it can reserve 30% of
 the board's budget for a second search. If the first planned attempt that
 would succeed there has no reported score, Stockfish compares it directly
-with that board's best move. A larger measured loss can change the plan
-once. After any mating retry comparisons, two remaining review slots
+with that board's best move. With MultiPV of at least three, a review
+of the leading rook move can include a queen move to the same square.
+Another engine board must report it as a capture. Here the landing must
+be empty, the queen move unscored, and a legal reply must cost at least
+400 centipawns after immediate recaptures. Score both moves against the
+same reference in one search. Only a larger measured loss can lower
+an estimate. A missing reference leaves both estimates unchanged.
+
+After any mating retry comparisons, two remaining review slots
 can check one threat to a rook or queen, including on a board outside
 the initial engine sample. The review requires MultiPV of at least
 two and a per-board budget of at least 20 ms or a fixed-depth search.
