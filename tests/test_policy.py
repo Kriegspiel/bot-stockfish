@@ -2404,3 +2404,102 @@ def test_rook_guard_uses_the_full_pool_without_new_searches(clock, call, capture
         assert order == original
     else:
         assert original[:2] == ("a1a8", "g2g3")
+
+
+@pytest.mark.parametrize(
+    "placement, actions, expected",
+    [
+        ("8/8/8/8/8/8/3Q4/3K4", ("d2e3", "d2c3", "d2d8", "d1e1"), ("d2e3", "d2d8", "d1e1", "d2c3")),
+        ("8/8/8/8/8/8/8/2K1R3", ("e1e2", "e1e8", "e1d1", "e1h1"), ("e1e2", "e1d1", "e1h1", "e1e8")),
+        ("8/8/8/8/8/8/3B4/2K5", ("d2e1", "d2a5", "d2h6", "c1b2"), ("d2e1", "d2h6", "c1b2", "d2a5")),
+        ("8/8/8/8/8/8/3N4/4K3", ("d2b1", "d2e4", "e1f1", "d2b3"), ("d2b1", "e1f1", "d2e4", "d2b3")),
+    ],
+)
+def test_unobstructable_refusal_leaves_only_retries_on_the_pin_line(placement, actions, expected):
+    from stockfish_bot.evidence import Event
+    from stockfish_bot.policy import _defer_pinned_retries
+
+    belief = BeliefState(chess.WHITE, placement + " w - - 0 1", actions, events=(Event(False),))
+    assert _defer_pinned_retries(belief, actions) == expected
+
+
+@pytest.mark.parametrize("ruleset", ["wild16", "berkeley", "cincinnati"])
+@pytest.mark.parametrize("clock", [2, 5, 1200])
+def test_recorded_pin_restricts_fallback_only_for_the_same_turn(ruleset, clock):
+    from dataclasses import replace
+
+    from stockfish_bot.evidence import Event
+    from stockfish_bot.policy import _defer_pinned_retries
+
+    actions = ("d2e2", "d2d4", "d2f4", "d1e1")
+    refused = Event(True, "d2e3", move_done=False)
+    belief = BeliefState(
+        chess.WHITE, "8/8/8/8/8/8/3Q4/3K4 w - - 0 1", actions,
+        ruleset=ruleset, events=(Event(False), refused), positions=(), seconds_left=clock,
+    )
+    assert _defer_pinned_retries(belief, actions) == ("d2d4", "d1e1", "d2e2", "d2f4")
+    assert set(ranked_actions(belief)[:2]) == {"d2d4", "d1e1"}
+    later = replace(belief, events=(refused, Event(True, "d2d3"), Event(False)))
+    assert _defer_pinned_retries(later, actions)[0] == "d2e2"
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["check", "no_history", "own_move", "slider", "blocked", "occupied", "pawn", "king", "unrelated", "invalid"],
+)
+def test_ambiguous_or_obstructed_refusal_cannot_establish_a_pin(reason):
+    from stockfish_bot.evidence import Event
+    from stockfish_bot.policy import _defer_pinned_retries
+
+    board = chess.Board("8/8/8/8/8/3Q4/8/3K4 w - - 0 1")
+    events = (Event(False),)
+    refusal, retry = "d3e3", "d3c3"
+    if reason == "check":
+        events = (Event(False, checks=("CHECK_RANK",)),)
+    elif reason == "no_history":
+        events = ()
+    elif reason == "own_move":
+        events = (Event(True, "e4d3"),)
+    elif reason == "slider":
+        refusal = "d3g3"
+    elif reason == "blocked":
+        board.set_piece_at(chess.D2, chess.Piece(chess.PAWN, chess.WHITE))
+    elif reason == "occupied":
+        board.set_piece_at(chess.E3, chess.Piece(chess.PAWN, chess.WHITE))
+    elif reason == "pawn":
+        board.set_piece_at(chess.D3, chess.Piece(chess.PAWN, chess.WHITE))
+        refusal, retry = "d3e4", "d3c4"
+    elif reason == "king":
+        refusal, retry = "d1e1", "d1c1"
+    elif reason == "unrelated":
+        board.set_piece_at(chess.C3, board.remove_piece_at(chess.D3))
+        refusal, retry = "c3d3", "c3b3"
+    else:
+        refusal = "d3e5"
+    order = (refusal, retry, "d1c2")
+    belief = BeliefState(chess.WHITE, board.fen(), order, events=events)
+    assert _defer_pinned_retries(belief, order) == order
+
+
+@pytest.mark.skipif(not shutil.which("stockfish"), reason="local Stockfish binary required")
+@pytest.mark.parametrize("white", [True, False])
+def test_stockfish_keeps_the_capture_but_avoids_futile_retries_after_a_hidden_pin(white):
+    from stockfish_bot.evidence import Event
+
+    # Stockfish sees a plausible free queen. Another compatible position
+    # has that queen behind our own, pinning it to our king.
+    sample = chess.Board("k7/8/8/8/8/4q3/3Q4/3K4 w - - 0 1")
+    pinned = chess.Board("k2q4/8/8/8/8/8/3Q4/3K4 w - - 0 1")
+    visible = chess.Board("8/8/8/8/8/8/3Q4/3K4 w - - 0 1")
+    order = ("d2e3", "d2c3", "d2d3", "d2e2", "d2d4", "d2c2", "d1c1")
+    if not white:
+        sample, pinned, visible = (board.mirror() for board in (sample, pinned, visible))
+        order = ("d7e6", "d7c6", "d7d6", "d7e7", "d7d5", "d7c7", "d8c8")
+    belief = BeliefState(white, visible.fen(), order, positions=(sample.fen(),), events=(Event(False),))
+    config = StockfishConfig(stockfish_path="stockfish", time_limit_seconds=0, random_seed=20)
+    ranked = ranked_actions(belief, config=config)
+    assert sorted(ranked) == sorted(order)
+    assert ranked[0] == order[0]
+    assert not pinned.is_legal(chess.Move.from_uci(ranked[0]))
+    assert pinned.is_legal(chess.Move.from_uci(ranked[1]))
+    assert set(ranked[1:4]) == {order[2], order[4], order[6]}

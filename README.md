@@ -302,6 +302,21 @@ any of the three rulesets can still finish.
    straight pawn pushes onto or through the announced square. Pawns can recapture
    diagonally, including with promotion. Outside check, defer longer moves
    along refused slider routes. All attempts come from the API list.
+
+   After Stockfish finishes ranking the moves, check what reaching each
+   retry would imply. Outside check, a knight jump or a one-square move
+   by a bishop, rook or queen has no space for a hidden blocker. An
+   opponent on the target could be captured. If the referee refuses
+   such a move away from a clear line to our king, that piece is pinned.
+   Keep retries along the pin line, including a capture of the attacker,
+   and move the other attempts by that piece to the end. A knight has
+   no moves along its pin line.
+
+   Use the same rule for recorded refusals on the current turn and for
+   the fallback order. Preserve the engine's original tie order during
+   search. The first accepted move stays the same for a fixed ranking.
+   Skipping a refusal changes the recorded history and can change the
+   positions sampled on later turns.
 4. With a rook or queen against a lone king, track possible king squares and
    compare the worst referee replies. Avoid capture of the mating piece and
    stalemate. When safe promotions on the same square have the same
