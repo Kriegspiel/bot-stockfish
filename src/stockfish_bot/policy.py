@@ -95,28 +95,27 @@ def ranked_actions(
     if not actions:
         return ()
 
-    fallback = fallback_ranked_actions(belief)
     config = config or StockfishConfig.from_env()
     if not config.enabled or (belief.seconds_left is not None and belief.seconds_left < 3):
-        return fallback
+        return fallback_ranked_actions(belief)
     if ending := rank_lone_king(belief):
         return ending
 
     if len(actions) == 1 or belief.positions == ():
-        return fallback
+        return fallback_ranked_actions(belief)
 
     engine_factory = engine_factory or _open_engine
     try:
         engine = engine_factory(config.stockfish_path)
     except (FileNotFoundError, PermissionError, OSError, chess.engine.EngineError) as exc:
         logger.warning("Stockfish unavailable; using fallback ranking: %s", exc)
-        return fallback
+        return fallback_ranked_actions(belief)
 
     try:
-        ranked = ranked_actions_with_engine(belief, engine=engine, config=config, fallback=fallback)
+        ranked = ranked_actions_with_engine(belief, engine=engine, config=config)
     except (OSError, chess.engine.EngineError, chess.engine.EngineTerminatedError) as exc:
         logger.warning("Stockfish analysis failed; using fallback ranking: %s", exc)
-        ranked = fallback
+        ranked = fallback_ranked_actions(belief)
     finally:
         try:
             engine.quit()
@@ -135,10 +134,12 @@ def ranked_actions_with_engine(
     ending = rank_lone_king(belief)
     if ending:
         return ending
-    fallback = tuple(fallback or fallback_ranked_actions(belief))
+    # Keep the original tie order for all engine searches. A pin inferred
+    # from a planned refusal only applies to the finished retry sequence.
+    fallback = tuple(fallback or _fallback_order(belief))
     visible = visible_board(belief.visible_fen)
     if not visible or not fallback:
-        return fallback
+        return _defer_pinned_retries(belief, fallback)
 
     seed = config.random_seed
     if seed is None:
@@ -148,7 +149,7 @@ def ranked_actions_with_engine(
     seconds = config.time_limit_seconds
     if belief.seconds_left is not None:
         if belief.seconds_left < 3:
-            return fallback
+            return _defer_pinned_retries(belief, fallback)
         samples = min(samples, 2 if belief.seconds_left < 10 else 8)
         seconds = min(seconds or 1, belief.seconds_left * 0.05 / samples)
     if belief.positions is None:
@@ -157,7 +158,7 @@ def ranked_actions_with_engine(
     ample_time = belief.seconds_left is None or belief.seconds_left >= 10
     boards = sample_hypothesis_boards(belief, count=max(16, samples), rng=random.Random(seed), runner=runner)
     if not boards:
-        return fallback
+        return _defer_pinned_retries(belief, fallback)
 
     moves = {m: uci for uci in fallback if (m := parse_move(uci))}
     limit = chess.engine.Limit(depth=config.depth, time=seconds if seconds > 0 else None)
@@ -219,7 +220,7 @@ def ranked_actions_with_engine(
             {moves[m]: (_tactics(board, m, config.weights, threatened[i], cautious), scores.get(m)) for m in legal}
         )
     if not outcomes:
-        return fallback
+        return _defer_pinned_retries(belief, fallback)
     last = latest_move(belief)
     mate_retries = {}
     confirmed = False
@@ -422,7 +423,7 @@ def ranked_actions_with_engine(
             and 2 * sum(move in lines and lines[move] > 1 - _MATE_SCORE for lines in evasions) > len(evasions)
         }
         plan = _flight_retries(plan, outcomes, flights, preferred)
-    return plan
+    return _defer_pinned_retries(belief, plan)
 
 
 def _landing_balance(board: chess.Board, move: chess.Move) -> float | None:
@@ -1618,6 +1619,10 @@ def _distinct_routes(actions: Sequence[str]) -> tuple[str, ...]:
 
 
 def fallback_ranked_actions(belief: BeliefState) -> tuple[str, ...]:
+    return _defer_pinned_retries(belief, _fallback_order(belief))
+
+
+def _fallback_order(belief: BeliefState) -> tuple[str, ...]:
     actions = tuple(dict.fromkeys(move for move in belief.legal_actions if isinstance(move, str)))
     board = visible_board(belief.visible_fen)
     last = latest_move(belief)
@@ -1628,6 +1633,49 @@ def fallback_ranked_actions(belief: BeliefState) -> tuple[str, ...]:
     ]
     order = _distinct_routes([uci for uci, _ in sorted(scores, key=lambda item: (-item[1], item[0]))])
     return _feasible_first(belief, board, order) if board else order
+
+
+def _defer_pinned_retries(belief: BeliefState, order: tuple[str, ...]) -> tuple[str, ...]:
+    """After a refused jump or single step, keep only moves along the pin line."""
+    last = latest_move(belief)
+    if not last or last.ours or last.checks or len(order) < 2:
+        return order
+    board = visible_board(belief.visible_fen)
+    if not board or (king := board.king(belief.color)) is None:
+        return order
+
+    pins = {}
+
+    def note_refusal(move: chess.Move) -> None:
+        # A knight jump or a one-square slider move has no hidden
+        # intermediate blocker. An enemy on the target would be taken.
+        # Outside check, only exposing our king can make it illegal.
+        source = move.from_square
+        if board.piece_type_at(source) not in (chess.KNIGHT, chess.BISHOP, chess.ROOK, chess.QUEEN):
+            return
+        ray = chess.ray(king, source)
+        if (
+            ray
+            and not ray & chess.BB_SQUARES[move.to_square]
+            and not chess.between(king, source) & board.occupied
+            and not chess.between(source, move.to_square)
+            and board.is_pseudo_legal(move)
+        ):
+            pins[source] = ray
+
+    for move in rejected_moves(belief):
+        note_refusal(move)
+    possible, deferred = [], []
+    for uci in order:
+        move = parse_move(uci)
+        if move and move.from_square in pins and not pins[move.from_square] & chess.BB_SQUARES[move.to_square]:
+            deferred.append(uci)
+            continue
+        possible.append(uci)
+        # Reaching the next attempt means this one was refused.
+        if move:
+            note_refusal(move)
+    return tuple(possible + deferred)
 
 
 def _feasible_first(belief: BeliefState, board: chess.Board, order: Sequence[str]) -> tuple[str, ...]:

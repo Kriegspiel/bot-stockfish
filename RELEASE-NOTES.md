@@ -1,5 +1,15 @@
 # Release Notes
 
+## 1.23.0 — Skip retries that would expose our king
+
+- Use a refused knight jump or one-square slider move to recognize an
+  absolute pin outside check. Defer later attempts that cannot keep
+  the king protected. Preserve moves along the pin line.
+- Check Stockfish's completed plan and the fallback order, including
+  refusals recovered on the current turn. Keep the first accepted move
+  for that turn. Later sampling can change with fewer recorded refusals.
+- No extra engine searches, configuration or dependency changes.
+
 ## 1.22.0 — Check the landing square before a back-rank rook capture
 
 - After accounting for earlier refusals, compare a speculative capture
