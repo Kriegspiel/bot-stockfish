@@ -243,6 +243,23 @@ any of the three rulesets can still finish.
    or promotion pressure and below ten seconds. It uses no extra
    searches. A genuinely free pawn may survive for another turn.
 
+   When both sides have a king and one major piece, a speculative
+   capture can lose our last piece. Ignore positions and engine lines
+   where any earlier king attempt would succeed. If the planned move
+   is legal throughout, captures somewhere and loses material after
+   recaptures on a majority of the remaining placements, consider a
+   square guarded by our king. Preserve a unanimous Stockfish choice,
+   a reported forced mate and any move that ends the game on a
+   remaining board.
+
+   A retreat must be legal, avoid ending the game and lose no material
+   after immediate recaptures on every surviving board. An equal trade
+   is acceptable. Require actual MultiPV scores within one pawn of best
+   on at least two distinct placements and at least half the surviving
+   searches. Reject any reported larger deficit or forced loss by mate.
+   This can pass up a genuine capture. The review uses no extra engine
+   calls and skips clocks under ten seconds.
+
    When each side has just one piece besides the king, a refused queen
    or rook slide can reveal the last enemy piece. Keep the first attempt.
    On boards where it would fail, find the farthest plausible blocker

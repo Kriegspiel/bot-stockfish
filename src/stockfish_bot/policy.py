@@ -394,8 +394,10 @@ def ranked_actions_with_engine(
             # Earlier material reviews use at most two spare searches.
             # Keep one in reserve for the retry after a blocked slide.
             remaining, _ = opponent_material_counts(opponent=not belief.color, material_summary=belief.material_summary)
-            if spare >= 3 and remaining == 2 and not rejected_moves(belief):
-                plan = _last_blocker_retry(engine, second, belief.positions, plan)
+            if remaining == 2:
+                plan = _guard_major_exchange(belief.positions, plan, reviews, bonuses)
+                if spare >= 3 and not rejected_moves(belief):
+                    plan = _last_blocker_retry(engine, second, belief.positions, plan)
     plan = _feasible_first(belief, visible, plan)
     if (
         len(pawn_lines) >= 2
@@ -752,6 +754,65 @@ def _guard_last_major(
     if best is None:
         return plan
     return (best[1],) + tuple(uci for uci in plan if uci != best[1])
+
+
+def _guard_major_exchange(
+    positions: Sequence[str],
+    plan: tuple[str, ...],
+    reviews: Sequence[tuple[int, chess.Board, dict[chess.Move, float]]],
+    bonuses: Mapping[str, float],
+) -> tuple[str, ...]:
+    """Keep the last major safe when an apparent capture usually loses it."""
+    sample = reviews[0][1]
+    king = sample.king(sample.turn)
+    moves = [chess.Move.from_uci(u) for u in plan]
+    index = next((i for i, move in enumerate(moves) if move.from_square != king), None)
+    if index is None:
+        return plan
+    raid = moves[index]
+    guard = chess.BB_KING_ATTACKS[king]
+    if guard & chess.BB_SQUARES[raid.to_square]:
+        return plan
+
+    # A rejected king step rules out both the position and its UCI scores.
+    def possible(board: chess.Board) -> bool:
+        return not any(board.is_legal(step) for step in moves[:index])
+
+    lines = {board.board_fen(): row for _, board, row in reviews if possible(board)}.values()
+    if len(lines) < 2 or any(row.get(raid, 0) > _MATE_SCORE / 2 for row in lines):
+        return plan
+    if all(row.get(raid) == max(row.values()) for row in lines):
+        return plan
+    boards = {b.board_fen(): b for b in map(chess.Board, positions) if possible(b)}.values()
+    losses = captures = 0
+    for board in boards:
+        if not board.is_legal(raid) or not board.occupied_co[not board.turn] & (board.rooks | board.queens):
+            return plan
+        balance = _landing_balance(board, raid)
+        if balance is None:
+            return plan
+        captures += board.is_capture(raid)
+        losses += balance < 0
+    if not captures or 2 * losses <= len(boards):
+        return plan
+
+    # Require two real near-best lines and a king-guarded route on
+    # every remaining board. An immediate equal trade is acceptable.
+    for move in moves[index + 1 :]:
+        if move.from_square != raid.from_square or not guard & chess.BB_SQUARES[move.to_square]:
+            continue
+        gaps = [max(row.values()) - row[move] for row in lines if move in row]
+        if len(gaps) < 2 or 2 * len(gaps) < len(lines) or max(gaps) > PIECE_VALUES[chess.PAWN]:
+            continue
+        uci = move.uci()
+        if bonuses[uci] < 0 or any(row.get(move, 0) < -_MATE_SCORE / 2 for row in lines):
+            continue
+        if all(
+            board.is_legal(move) and (balance := _landing_balance(board, move)) is not None and balance >= 0
+            for board in boards
+        ):
+            return plan[:index] + (uci,) + tuple(u for u in plan[index:] if u != uci)
+    return plan
 
 
 def _flight_retries(

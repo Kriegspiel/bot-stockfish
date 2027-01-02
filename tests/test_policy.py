@@ -2038,6 +2038,123 @@ def test_stockfish_supports_guarded_move_when_a_king_can_retake(piece):
     assert _guard_last_major(positions, plan, lines, dict.fromkeys(plan, 0)) == ("c3d3", "c3c5")
 
 
+# In the first three positions Kd4 fails. The queen is really on g1
+# in only one of them. In the other two it can take our major on g1.
+_EXCHANGE_BOARDS = (
+    "8/8/7k/8/8/2K5/8/1Q4q1 w - - 0 1",
+    "8/8/7k/8/6q1/2K5/8/1Q6 w - - 0 1",
+    "8/8/8/7k/6q1/2K5/8/1Q6 w - - 0 1",
+    "8/8/7k/6q1/8/2K5/8/1Q6 w - - 0 1",
+)
+_EXCHANGE_PLAN = ("c3d4", "b1g1", "b1b2", "b1d1", "c3d2")
+
+
+@pytest.mark.parametrize(
+    "clock,capture,guard",
+    [(10, False, True), (5, False, False), (10, True, False)],
+)
+def test_guard_a_major_retry_after_a_king_refusal(monkeypatch, clock, capture, guard):
+    from stockfish_bot.belief import Event
+
+    # Isolate the final safety pass. The last board accepts the king step
+    # and its strong objection to Qb2 must not count after a refusal.
+    monkeypatch.setattr("stockfish_bot.policy._attempt_plan", lambda *args, **kwargs: _EXCHANGE_PLAN)
+    calls = []
+
+    class ExchangeEngine(FakeEngine):
+        def analyse(self, board, limit, *, root_moves, multipv):
+            calls.append(limit.time)
+            self.scores = {"b1b2": 30, "b1g1": 0, "b1d1": -100, "c3d2": -150}
+            if board.piece_at(chess.G5):
+                self.scores.update({"c3d4": 900, "b1b2": -500})
+            return super().analyse(board, limit, root_moves=root_moves, multipv=multipv)
+
+    belief = BeliefState(
+        color=chess.WHITE,
+        visible_fen="8/8/8/8/8/2K5/8/1Q6 w - - 0 1",
+        legal_actions=_EXCHANGE_PLAN,
+        positions=_EXCHANGE_BOARDS,
+        events=(Event(False, capture_square=chess.G4 if capture else None),),
+        seconds_left=clock,
+        material_summary={"black": {"pieces_remaining": 2, "pawns_captured": 8}},
+    )
+    config = StockfishConfig(multipv=2, random_seed=7)
+    order = ranked_actions(belief, config=config, engine_factory=lambda _: ExchangeEngine({}))
+    expected = ("c3d4", "b1b2", "b1g1", "b1d1", "c3d2") if guard else _EXCHANGE_PLAN
+    assert order == expected
+    assert calls == pytest.approx([0.035] * 4 if clock >= 10 else [0.05] * 2)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["one score", "duplicate", "large gap", "mate", "forced loss", "unanimous", "tie", "no prize", "history", "unsafe"],
+)
+def test_retain_last_major_plan_without_both_danger_and_engine_support(case):
+    from stockfish_bot.policy import _guard_major_exchange
+
+    king, raid, guard, *_ = map(chess.Move.from_uci, _EXCHANGE_PLAN)
+    boards = list(map(chess.Board, _EXCHANGE_BOARDS))
+    scores = [{raid: 900}, {guard: 0, raid: -500}, {guard: -5, raid: -400}, {guard: 100}]
+    bonuses = dict.fromkeys(_EXCHANGE_PLAN, 0)
+    if case == "one score":
+        del scores[2][guard]
+    if case == "duplicate":
+        boards[2] = boards[1].copy()
+        boards[2].halfmove_clock += 1
+    if case == "large gap":
+        scores[2] = {raid: 110, guard: 9}
+    if case == "mate":
+        scores[0][raid] = 99997
+    if case == "forced loss":
+        scores[2] = {raid: -99998, guard: -99997}
+    if case == "unanimous":
+        scores[1][raid] = scores[2][raid] = 10
+    if case == "history":
+        bonuses[guard.uci()] = -100
+    reviews = [(i, q, scores[i]) for i, q in enumerate(boards)]
+    if case == "tie":
+        boards.pop(2)
+        reviews.pop(2)
+    if case == "no prize":
+        boards.pop(0)
+        reviews.pop(0)
+    assert boards[-1].is_legal(king)
+    if case == "unsafe":
+        # A board outside the engine sample allows ...Rxb2. Even after
+        # Kxb2, giving a queen for a rook fails the material test.
+        boards.extend(
+            [
+                chess.Board("8/8/8/8/6qk/2K5/8/1Q6 w - - 0 1"),
+                chess.Board("8/8/7k/8/1r6/2K5/8/1Q6 w - - 0 1"),
+            ]
+        )
+        assert all(q.is_valid() and not q.is_legal(king) for q in boards[-2:])
+    result = _guard_major_exchange([q.fen() for q in boards], _EXCHANGE_PLAN, reviews, bonuses)
+    assert result == _EXCHANGE_PLAN
+
+
+@pytest.mark.skipif(not shutil.which("stockfish"), reason="local Stockfish binary required")
+@pytest.mark.parametrize("piece", ["R", "Q"])
+@pytest.mark.parametrize("white", [True, False])
+def test_stockfish_supports_a_guarded_retreat_against_a_final_queen(piece, white):
+    from stockfish_bot.policy import _guard_major_exchange, _sample_scores
+
+    boards = [chess.Board(fen.replace("Q", piece)) for fen in _EXCHANGE_BOARDS]
+    if not white:
+        boards = [board.mirror() for board in boards]
+    plan = ("c3d4", "b1g1", "b1b2") if white else ("c6d5", "b8g8", "b8b7")
+    roots = list(map(chess.Move.from_uci, plan[1:]))
+    reviews = []
+    with chess.engine.SimpleEngine.popen_uci("stockfish") as engine:
+        for i, board in enumerate(boards[1:3], start=1):
+            lines = _sample_scores(
+                board=board, root_moves=roots, engine=engine, limit=chess.engine.Limit(depth=6), multipv=2
+            )
+            reviews.append((i, board, lines))
+    result = _guard_major_exchange([q.fen() for q in boards], plan, reviews, dict.fromkeys(plan, 0))
+    assert result == (plan[0], plan[2], plan[1])
+
+
 # Qg7 mates on two different boards. A hidden rook can instead block
 # the path from e7, in which case the next attempt must stay available.
 _SLIDER_MATES = (_MATE_A.replace("2Q2", "1Q3"), _MATE_B.replace("2Q2", "1Q3"))
