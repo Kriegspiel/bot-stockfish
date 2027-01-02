@@ -71,6 +71,22 @@ any of the three rulesets can still finish.
    Stockfish samples to consider a blockade or a capture on the predicted
    promotion square.
 
+   A reported piece loss can also justify taking back with an
+   undefended queen. In Wild 16 and Cincinnati, waive the general
+   capture discount only when a majority of the reviewed Stockfish
+   boards rank that recapture first, including at least two different
+   types of enemy piece on the announced square. Every review must
+   score it within a pawn of the best and avoid a forced mating loss.
+   Every tracked position must allow the recapture of a non-pawn
+   without exposing the landing square to attack or causing stalemate.
+   The other tactical costs and retry order still apply.
+
+   Berkeley omits the captured piece category. Keep the usual discount
+   there and on short clocks, during check, on pawn-capture calls or
+   when a mating opportunity or an urgent defense takes priority.
+   This uses existing searches. A hidden defender can still make the
+   exchange unfavorable when the tracked positions miss it.
+
    A friendly piece can also block our own promotion. When a pawn is
    one step away, look at the reply Stockfish predicts after moving
    that piece. On each analyzed board where the pawn can then queen,

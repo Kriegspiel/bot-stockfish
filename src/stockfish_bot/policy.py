@@ -255,6 +255,27 @@ def ranked_actions_with_engine(
         urgent_defense = bool(promotion_risks or mate_threats)
         for uci, penalty in mate_threats.items():
             bonuses[uci] -= penalty
+    if (
+        cautious
+        and visible.queens
+        and last
+        and not last.ours
+        and last.captured_kind == "PIECE"
+        and last.capture_square is not None
+        and not (last.checks or last.pawn_capture_available or urgent_defense or mate_roots)
+        and len(reviews) == samples >= 2
+    ):
+        for move, uci in moves.items():
+            if (
+                move.to_square == last.capture_square
+                and visible.piece_type_at(move.from_square) == chess.QUEEN
+                and _clear_queen_recapture(move, belief.positions, reviews)
+            ):
+                # Keep the normal tactical costs, but waive the blanket
+                # penalty for capturing on a disclosed square.
+                for board, row, danger in zip(outcome_boards, outcomes, threatened):
+                    tactical = _tactics(board, move, config.weights, danger, cautious=False)
+                    row[uci] = (tactical, row[uci][1])
     probes = {
         uci
         for move, uci in moves.items()
@@ -428,6 +449,40 @@ def ranked_actions_with_engine(
         }
         plan = _flight_retries(plan, outcomes, flights, preferred)
     return _defer_pinned_retries(belief, plan)
+
+
+def _clear_queen_recapture(
+    move: chess.Move,
+    positions: Sequence[str],
+    reviews: Sequence[tuple[int, chess.Board, dict[chess.Move, float]]],
+) -> bool:
+    """Require agreement even when Stockfish sees different captors."""
+    best = 0
+    captors = set()
+    for _, board, lines in reviews:
+        if move not in lines or lines[move] <= -_MATE_SCORE / 2:
+            return False
+        deficit = max(lines.values()) - lines[move]
+        if deficit > PIECE_VALUES[chess.PAWN]:
+            return False
+        if not deficit:
+            best += 1
+            captors.add(board.piece_type_at(move.to_square))
+    if 2 * best <= len(reviews) or len(captors) < 2:
+        return False
+    for fen in positions:
+        board = chess.Board(fen)
+        if not board.is_legal(move) or board.piece_type_at(move.to_square) not in (
+            chess.KNIGHT,
+            chess.BISHOP,
+            chess.ROOK,
+            chess.QUEEN,
+        ):
+            return False
+        board.push(move)
+        if board.is_attacked_by(board.turn, move.to_square) or board.is_stalemate():
+            return False
+    return True
 
 
 def _landing_balance(board: chess.Board, move: chess.Move) -> float | None:
