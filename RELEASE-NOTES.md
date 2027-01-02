@@ -1,5 +1,16 @@
 # Release Notes
 
+## 1.26.0 — Keep the last major safe after a refused king move
+
+- With one major per side, reconsider an apparent capture that loses
+  material in most remaining positions. Exclude positions and engine
+  lines contradicted by earlier king refusals.
+- Prefer a king-guarded route only if actual Stockfish lines support it
+  and every remaining position allows it without an immediate net
+  loss. Keep the earlier king attempts and the original fallback.
+- A real capture can be missed. No extra searches, clock changes,
+  dependency changes or new settings.
+
 ## 1.25.0 — Preserve a mating retry behind a guarded check
 
 - Before an uncertain queen or rook mate, try a safer check when
