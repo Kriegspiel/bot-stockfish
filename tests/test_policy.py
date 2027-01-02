@@ -2853,3 +2853,114 @@ def test_stockfish_keeps_the_capture_but_avoids_futile_retries_after_a_hidden_pi
     assert not pinned.is_legal(chess.Move.from_uci(ranked[0]))
     assert pinned.is_legal(chess.Move.from_uci(ranked[1]))
     assert set(ranked[1:4]) == {order[2], order[4], order[6]}
+
+
+def _recapture_pool():
+    return tuple(f"4k3/7p/8/8/3{piece}4/3Q4/8/2K4R w - - 0 1" for piece in "nbrq")
+
+
+@pytest.mark.parametrize(
+    "ruleset,announcement,seconds,checks,pawn_call,expected",
+    [
+        ("wild16", "PIECE", 10, (), False, "d3d4"),
+        ("cincinnati", "PIECE", 1200, (), False, "d3d4"),
+        ("berkeley", None, 1200, (), False, "d3d2"),
+        ("cincinnati", "PAWN", 1200, (), False, "d3d2"),
+        ("cincinnati", "PIECE", 5, (), False, "d3d2"),
+        ("cincinnati", "PIECE", 1200, ("CHECK_FILE",), False, "d3d2"),
+        ("cincinnati", "PIECE", 1200, (), True, "d3d2"),
+    ],
+)
+def test_queen_recapture_uses_the_announced_loss_and_existing_uci_lines(
+    ruleset, announcement, seconds, checks, pawn_call, expected
+):
+    from stockfish_bot.evidence import Event
+
+    last = Event(False, checks=checks, capture_square=chess.D4, captured_kind=announcement, has_pawn_capture=pawn_call)
+    belief = BeliefState(
+        color=chess.WHITE,
+        visible_fen="8/8/8/8/8/3Q4/8/2K4R w - - 0 1",
+        legal_actions=("d3d2", "d3d4", "h1h2"),
+        positions=_recapture_pool(),
+        events=(last,),
+        ruleset=ruleset,
+        seconds_left=seconds,
+    )
+    engine = FakeEngine({"d3d4": 150, "d3d2": 120, "h1h2": 40})
+    config = StockfishConfig(sample_count=4, multipv=2, random_seed=8)
+    order = ranked_actions(belief, config=config, engine_factory=lambda _: engine)
+    assert order[0] == expected
+    assert sorted(order) == sorted(belief.legal_actions)
+    assert engine.closed
+
+
+@pytest.mark.parametrize("mirror", [False, True])
+@pytest.mark.parametrize(
+    "gaps,eligible",
+    [
+        ((0, 0, 0, 100), True),
+        ((0, 0, 0, 101), False),
+        ((0, 0, 1, 1), False),
+        ((0, 0, 0, None), False),
+    ],
+)
+def test_queen_recapture_needs_a_majority_without_a_clear_uci_objection(mirror, gaps, eligible):
+    from stockfish_bot.policy import _clear_queen_recapture
+
+    boards = [chess.Board(fen) for fen in _recapture_pool()]
+    if mirror:
+        boards = [board.mirror() for board in boards]
+    capture = chess.Move.from_uci("d6d5" if mirror else "d3d4")
+    other = chess.Move.from_uci("d6d7" if mirror else "d3d2")
+    reviews = []
+    for i, (board, gap) in enumerate(zip(boards, gaps)):
+        scores = {other: 100}
+        if gap is not None:
+            scores[capture] = 100 - gap
+        reviews.append((i, board, scores))
+    assert _clear_queen_recapture(capture, [board.fen() for board in boards], reviews) is eligible
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "4k3/7p/5b2/8/3n4/3Q4/8/2K4R w - - 0 1",  # A bishop can take the queen.
+        "4k3/7p/8/8/3p4/3Q4/8/2K4R w - - 0 1",  # Only a pawn to take.
+        "4k3/7p/8/8/8/3Q4/8/2K4R w - - 0 1",  # No piece to take.
+        "4k3/7p/8/8/3n4/2rQ4/8/2K4R w - - 0 1",  # The capture leaves our king in check.
+        "4k3/7p/8/8/3n4/1K1Q4/8/3r3R w - - 0 1",  # Moving the queen uncovers a rook.
+    ],
+)
+def test_queen_recapture_checks_positions_outside_the_uci_sample(extra):
+    from stockfish_bot.policy import _clear_queen_recapture
+
+    move = chess.Move.from_uci("d3d4")
+    pool = _recapture_pool()
+    reviews = [(i, chess.Board(fen), {move: 100}) for i, fen in enumerate(pool)]
+    assert _clear_queen_recapture(move, pool, reviews)
+    assert not _clear_queen_recapture(move, (*pool, extra), reviews)
+
+
+def test_queen_recapture_rejects_the_same_assumed_captor_or_a_forced_loss():
+    from stockfish_bot.policy import _clear_queen_recapture
+
+    move = chess.Move.from_uci("d3d4")
+    pool = _recapture_pool()
+    board = chess.Board(pool[0])
+    first = (0, board, {move: 100})
+    second = (1, chess.Board(pool[1]), {move: -99998})
+    same_captor = (1, chess.Board("4k3/6p1/8/8/3n4/3Q4/8/2K4R w - - 0 1"), {move: 100})
+    assert not _clear_queen_recapture(move, pool, [first, same_captor])
+    assert not _clear_queen_recapture(move, pool, [first, second])
+
+
+def test_queen_recapture_declines_a_possible_stalemate():
+    from stockfish_bot.policy import _clear_queen_recapture
+
+    move = chess.Move.from_uci("g5g6")
+    boards = [chess.Board(f"7k/p7/6{piece}1/6Q1/3K4/8/8/8 w - - 0 1") for piece in "nb"]
+    reviews = [(i, board, {move: 120}) for i, board in enumerate(boards)]
+    positions = [board.fen() for board in boards]
+    assert _clear_queen_recapture(move, positions, reviews)
+    positions.append("7k/8/6n1/6Q1/3K4/8/8/8 w - - 0 1")
+    assert not _clear_queen_recapture(move, positions, reviews)

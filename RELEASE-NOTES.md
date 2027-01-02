@@ -1,5 +1,16 @@
 # Release Notes
 
+## 1.27.0 — Reconsider a queen recapture after a piece loss
+
+- In Cincinnati and Wild 16, use existing Stockfish lines to
+  reconsider a queen recapture which the usual exposure penalty
+  would discourage. Require first-place support against several
+  possible captor types and a safe landing across the tracked pool.
+- Preserve the penalty when evidence is missing, the referee reports
+  a pawn loss, or a sampled defender can attack the queen. A defender
+  missing from all positions can still turn the exchange against us.
+- No new searches, clock allowances, dependencies or settings.
+
 ## 1.26.0 — Keep the last major safe after a refused king move
 
 - With one major per side, reconsider an apparent capture that loses
