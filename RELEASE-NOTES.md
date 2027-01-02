@@ -1,5 +1,15 @@
 # Release Notes
 
+## 1.24.0 — Check both attackers on a disputed square
+
+- When Stockfish reviews a rook move to an empty square, include an
+  exposed queen move to that square if another position supports a
+  queen capture there. This can prevent a rook downgrade from sending
+  the queen into the same attack.
+- Use the same search slot with MultiPV of at least three. Retain
+  missing estimates unless the engine reports both the move and the
+  reference score. Short-clock play and search limits are unchanged.
+
 ## 1.23.0 — Skip retries that would expose our king
 
 - Use a refused knight jump or one-square slider move to recognize an
