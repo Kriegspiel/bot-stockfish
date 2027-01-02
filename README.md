@@ -122,6 +122,20 @@ any of the three rulesets can still finish.
    attempts again. Skip this validation below ten seconds. With at most
    three enemy pieces the tactical check still tests each legal move.
 
+   Some positions allow a mate but others lose the attacking queen
+   or rook. After a quiet reply, Stockfish can try a guarded check with
+   that same piece first. It must be a reported line that works on a
+   majority of the positions left after earlier refusals. Wherever it
+   works it must give check and keep a defender. It must fail on every
+   position where the original move mates, leaving that move next.
+
+   Require at least two fewer immediate major losses across those
+   positions. Use two spare searches on distinct boards where the
+   guarded check saves the attacker. Both must favor the check and
+   neither may report a forced loss by mate for it. A refusal costs
+   one extra attempt. The review skips short clocks, check evasions,
+   urgent defenses, positive pawn calls and confirmed mating plans.
+
    The plan can start with attempts that none of the initial engine
    positions permits. Before the first attempt legal on an engine board,
    look for a rook or queen move that loses at least 400 centipawns on

@@ -414,6 +414,131 @@ def test_uci_compares_the_mating_retry(mate_retry):
     assert ranked_actions(mate_retry, config=config)[0] == "f7g7"
 
 
+# Qa8 mates if a rook blocks b6. With an unseen bishop on e4 it
+# loses the queen. Qb5 is guarded by a4 and fails on both mate boards.
+_CHECK_ROUTES = (
+    "1Q6/5p1p/kr6/8/P7/8/7K/8 w - - 0 1",
+    "1Q6/7p/kr3p2/8/P7/8/7K/8 w - - 0 1",
+    "1Q6/5p1p/k7/8/P3b3/8/7K/8 w - - 0 1",
+    "1Q6/7p/k4p2/8/P3b3/8/7K/8 w - - 0 1",
+    "1Q6/5p2/k6p/8/P3b3/8/7K/8 w - - 0 1",
+)
+
+
+@pytest.mark.parametrize(
+    "clock,comparison,first,extra",
+    [
+        (10, "both", "b8b5", 2),
+        (10, "missing", "b8a8", 1),
+        (10, "split", "b8a8", 2),
+        (10, "losing", "b8a8", 1),
+        (5, "both", "b8a8", 0),
+    ],
+)
+def test_review_a_guarded_check_in_two_remaining_slots(clock, comparison, first, extra):
+    calls = []
+
+    class CheckEngine(FakeEngine):
+        def analyse(self, board, limit, *, root_moves, multipv):
+            calls.append(limit.time)
+            assert multipv == 2 and all(board.is_legal(m) for m in root_moves)
+            if len(root_moves) == 2:
+                assert [m.uci() for m in root_moves] == ["b8a8", "b8b5"]
+                assert board.bishops
+                self.scores = {"b8b5": 500, "b8a8": -500}
+                if comparison == "missing":
+                    multipv = 1
+                if comparison == "split" and len(calls) == 6:
+                    self.scores["b8a8"] = 600
+            lines = super().analyse(board, limit, root_moves=root_moves, multipv=multipv)
+            if len(root_moves) == 2 and comparison == "losing":
+                for n, line in enumerate(lines):
+                    line["score"] = chess.engine.PovScore(chess.engine.Mate(n - 3), chess.WHITE)
+            if board.rooks:
+                assert lines[0]["pv"][0].uci() == "b8a8"
+                lines[0]["score"] = chess.engine.PovScore(chess.engine.Mate(1), chess.WHITE)
+            return lines
+
+    belief = BeliefState(
+        color=chess.WHITE,
+        visible_fen="1Q6/8/8/8/P7/8/7K/8 w - - 0 1",
+        legal_actions=("b8a8", "b8b5", "h2g2", "h2g1", "h2g3"),
+        ruleset="berkeley",
+        positions=_CHECK_ROUTES,
+        seconds_left=clock,
+    )
+    engine = CheckEngine({"b8a8": 300, "b8b5": 1, "h2g2": 0, "h2g3": -40, "h2g1": -45})
+    config = StockfishConfig(multipv=2, random_seed=1)
+    order = ranked_actions(belief, config=config, engine_factory=lambda _: engine)
+    assert set(order) == set(belief.legal_actions)
+    assert order[0] == first
+    if first == "b8b5":
+        assert order[1] == "b8a8"
+    assert calls == pytest.approx(([0.035] * 4 if clock >= 10 else [0.05] * 2) + [0.015] * extra)
+
+
+@pytest.mark.parametrize("case", ["mate", "tie", "duplicate", "unreported", "unguarded", "refused"])
+def test_skip_guarded_check_without_coverage_or_if_it_displaces_a_mate(case):
+    from stockfish_bot.policy import _guarded_check
+
+    boards = list(map(chess.Board, _CHECK_ROUTES))
+    attack, check = map(chess.Move.from_uci, ("b8a8", "b8b5"))
+    plan = ("b8a8", "b8b5")
+    if case == "mate":
+        # A knight now guards b6, so Qa8 can mate even with the file open.
+        for board in boards:
+            board.set_piece_at(chess.D7, chess.Piece(chess.KNIGHT, chess.WHITE))
+        boards[0].remove_piece_at(chess.B6)
+        boards[0].set_piece_at(chess.E6, chess.Piece(chess.ROOK, chess.BLACK))
+        assert boards[0].is_legal(check)
+        boards[0].push(attack)
+        assert boards[0].is_checkmate()
+        boards[0].pop()
+    elif case == "tie":
+        boards.pop()
+    elif case == "duplicate":
+        boards[3:] = [boards[2]] * 2
+    elif case == "unguarded":
+        for board in boards:
+            board.remove_piece_at(chess.A4)
+    elif case == "refused":
+        # The earlier slide rules out all three bishop placements.
+        plan = ("b8b4",) + plan
+    lines = {attack: -100} if case == "unreported" else {attack: -100, check: 100}
+    assert _guarded_check(
+        None, chess.engine.Limit(depth=1), [q.fen() for q in boards], [(0, boards[2], lines)], plan, {"b8a8": attack}
+    ) is None
+
+
+@pytest.mark.skipif(not shutil.which("stockfish"), reason="local Stockfish binary required")
+@pytest.mark.parametrize("white", [True, False])
+def test_stockfish_preserves_a_mating_retry_after_a_guarded_check(white):
+    from stockfish_bot.policy import _guarded_check
+
+    boards = list(map(chess.Board, _CHECK_ROUTES))
+    if not white:
+        boards = [board.mirror() for board in boards]
+    prefix, mate, check = ("a4b5", "b8a8", "b8b5") if white else ("a5b4", "b1a1", "b1b4")
+    attack = chess.Move.from_uci(mate)
+    reviews = [(0, boards[2], {attack: -100, chess.Move.from_uci(check): 100})]
+    with chess.engine.SimpleEngine.popen_uci("stockfish") as engine:
+        result = _guarded_check(
+            engine,
+            chess.engine.Limit(depth=6),
+            [q.fen() for q in boards],
+            reviews,
+            (prefix, mate, check),
+            {mate: attack},
+        )
+    assert result == (prefix, check, mate)
+    for board in boards:
+        move = next(chess.Move.from_uci(u) for u in result if board.is_legal(chess.Move.from_uci(u)))
+        blocked = bool(board.rooks)
+        board.push(move)
+        assert board.is_checkmate() == blocked
+        assert not list(board.generate_legal_captures(to_mask=chess.BB_SQUARES[move.to_square]))
+
+
 _BLOCKED_PROMOTION = "R7/P7/2p2pk1/8/8/8/8/7K w - - 0 1"
 
 

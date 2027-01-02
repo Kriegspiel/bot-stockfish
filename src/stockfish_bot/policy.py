@@ -313,6 +313,8 @@ def ranked_actions_with_engine(
             and not (last and (last.checks or last.pawn_capture_available))
         ):
             checked = _review_unscored_major(engine, second, reviews, outcome_boards, outcomes, plan, config.multipv)
+            if checked is None and mate_retries and quiet:
+                checked = _guarded_check(engine, second, belief.positions, reviews, plan, mate_retries)
         # Avoid bringing a queen or rook off its home rank on the
         # strength of a speculative attack during development.
         home = chess.BB_RANK_1 if belief.color else chess.BB_RANK_8
@@ -1329,6 +1331,70 @@ def _review_unscored_major(
                 return plan
         escape = min(gaps, key=gaps.get).uci()
         return plan[:index] + (escape,) + tuple(u for u in plan[index:] if u != escape)
+    return None
+
+
+def _guarded_check(
+    engine: Any,
+    limit: chess.engine.Limit,
+    positions: Sequence[str],
+    reviews: Sequence[tuple[int, chess.Board, dict[chess.Move, float]]],
+    plan: tuple[str, ...],
+    mates: Mapping[str, chess.Move],
+) -> tuple[str, ...] | None:
+    """Try a guarded check before a possible mate only where the mate fails."""
+    index = next(i for i, uci in enumerate(plan) if uci in mates)
+    attack = mates[plan[index]]
+    if reviews[0][1].piece_type_at(attack.from_square) not in (chess.ROOK, chess.QUEEN):
+        return None
+
+    # A reported line only nominates a route. Price it on positions
+    # where the preceding attempts failed and the original check loses.
+    options = {
+        move
+        for _, board, lines in reviews
+        for move in lines
+        if move.from_square == attack.from_square
+        and move != attack
+        and board.gives_check(move)
+        and board.attackers_mask(board.turn, move.to_square) & ~chess.BB_SQUARES[move.from_square]
+    }
+    if not options:
+        return None
+    earlier = [chess.Move.from_uci(u) for u in plan[:index]]
+    pending = [b for b in map(chess.Board, positions) if not any(b.is_legal(move) for move in earlier)]
+    # The minority mate candidate is legal throughout the pool. Require
+    # a refusal of the new check wherever the original actually mates,
+    # so the mating attempt remains next in line.
+    for uci in plan[index + 1 :]:
+        check = chess.Move.from_uci(uci)
+        if check not in options:
+            continue
+        danger = {}
+        saved = tried = 0
+        for board in pending:
+            if not board.is_legal(check):
+                continue
+            tried += 1
+            board.push(attack)
+            mate = board.is_checkmate()
+            board.pop()
+            guards = board.attackers_mask(board.turn, check.to_square) & ~chess.BB_SQUARES[check.from_square]
+            if mate or not guards or not board.gives_check(check):
+                break
+            lost = _major_exposed(board, attack, attack.to_square)
+            exposed = _major_exposed(board, check, check.to_square)
+            saved += int(lost) - int(exposed)
+            if lost and not exposed and len(danger) < 2:
+                danger.setdefault(board.board_fen(), board)
+        else:
+            if 2 * tried <= len(pending) or saved < 2 or len(danger) < 2:
+                continue
+            for board in danger.values():
+                scores = _sample_scores(board=board, root_moves=[attack, check], engine=engine, limit=limit, multipv=2)
+                if len(scores) != 2 or scores[check] <= max(scores[attack], -_MATE_SCORE / 2):
+                    return plan
+            return plan[:index] + (uci,) + tuple(u for u in plan[index:] if u != uci)
     return None
 
 
