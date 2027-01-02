@@ -1,5 +1,16 @@
 # Release Notes
 
+## 1.25.0 — Preserve a mating retry behind a guarded check
+
+- Before an uncertain queen or rook mate, try a safer check when
+  every sampled mate blocks that route. On a refusal, the original
+  mating move is next.
+- Require fewer immediate losses and two favorable Stockfish
+  comparisons on distinct threatened boards. Use spare search slots
+  only, with at least ten seconds remaining when the clock is known.
+- A blocked probe adds one attempt. No configuration, dependency
+  or search limit changes.
+
 ## 1.24.0 — Check both attackers on a disputed square
 
 - When Stockfish reviews a rook move to an empty square, include an
